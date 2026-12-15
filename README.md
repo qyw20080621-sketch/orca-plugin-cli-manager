@@ -2,6 +2,12 @@
 
 An Orca plugin for installing, updating, resuming, and managing 24 AI coding CLIs across **Native**, **npm**, **uv**, and **App-managed (read-only)** categories with full proxy awareness and HTTP Range resumable downloads.
 
+## Install
+
+```sh
+orca plugin install qyw20080621-sketch/orca-plugin-cli-manager
+```
+
 ## Features
 
 - **Bilingual UI (`中 / EN`)**: Automatically detects `zh` from Orca's locale and includes a one-click `中/EN` header toggle.

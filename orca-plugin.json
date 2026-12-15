@@ -8,6 +8,7 @@
     "name": "Owen Qiao",
     "url": "https://github.com/qyw20080621-sketch"
   },
+  "repository": "https://github.com/qyw20080621-sketch/orca-plugin-cli-manager",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.246"
