@@ -3,7 +3,12 @@
   "id": "cli-manager",
   "name": "CLI Manager",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "Proxy-aware, byte-range resumable CLI installer, updater, and cache manager for AI coding CLIs.",
+  "author": {
+    "name": "Owen Qiao",
+    "url": "https://github.com/qyw20080621-sketch"
+  },
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.246"
   },

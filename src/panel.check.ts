@@ -1,8 +1,21 @@
-// `orca plugin check` renders the panel once per scenario, each with the worker on a fresh
-// host. Seed what the worker reads so check shows more than the first state.
 import { defineCheck } from 'orca/testing'
 
 export default defineCheck({
   fresh: {},
-  counted: { storage: { total: 41 } }
+  configured: {
+    storage: {
+      cli_manager_settings_v1: {
+        mode: 'custom',
+        customProxyUrl: 'http://127.0.0.1:10808',
+        noProxy: 'localhost,127.0.0.1,::1',
+        npmMirror: 'npmmirror',
+        customNpmRegistry: '',
+        pypiMirror: 'tsinghua',
+        customPypiIndexUrl: '',
+        perCliProxy: {},
+        maxRetries: 4,
+        timeoutSec: 300
+      }
+    }
+  }
 })
