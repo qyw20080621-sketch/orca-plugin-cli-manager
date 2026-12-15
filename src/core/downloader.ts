@@ -141,7 +141,8 @@ export function parseCurlHeaders(rawHeaders: string): RemoteHeadInfo {
     .filter((b) => /^HTTP\/\d(?:\.\d)?\s+\d{3}/i.test(b))
 
   const finalBlock = blocks.length > 0 ? blocks[blocks.length - 1] : rawHeaders
-  let totalBytes: number | null = null
+  let contentLength: number | null = null
+  let contentRangeTotal: number | null = null
   let etag: string | null = null
   let acceptRanges = false
 
@@ -152,13 +153,13 @@ export function parseCurlHeaders(rawHeaders: string): RemoteHeadInfo {
     const value = line.slice(colon + 1).trim()
     if (key === 'content-length') {
       const n = Number.parseInt(value, 10)
-      if (Number.isFinite(n) && n >= 0) totalBytes = n
+      if (Number.isFinite(n) && n >= 0) contentLength = n
     } else if (key === 'content-range') {
-      // e.g. bytes 0-0/186432000
+      // e.g. bytes 0-0/186432000 — always takes precedence over Content-Length on 206 responses.
       const match = value.match(/\/(\d+)$/)
       if (match) {
         const n = Number.parseInt(match[1], 10)
-        if (Number.isFinite(n) && n >= 0) totalBytes = n
+        if (Number.isFinite(n) && n >= 0) contentRangeTotal = n
         acceptRanges = true
       }
     } else if (key === 'etag') {
@@ -168,7 +169,7 @@ export function parseCurlHeaders(rawHeaders: string): RemoteHeadInfo {
     }
   }
 
-  return { totalBytes, etag, acceptRanges }
+  return { totalBytes: contentRangeTotal ?? contentLength, etag, acceptRanges }
 }
 
 export async function computeFileDigest(
@@ -192,7 +193,7 @@ export async function verifyFileChecksums(
   const actualSha256 = sha256Buf.toString('hex').toLowerCase()
 
   if (options.expectedSha256) {
-    const expected = options.expectedSha256.trim().toLowerCase()
+    const expected = options.expectedSha256.trim().toLowerCase().replace(/^sha256:/, '')
     if (actualSha256 !== expected) {
       throw new PluginActionError(
         'action_failed',
@@ -605,7 +606,14 @@ export class ResumableDownloader {
 
         if (attempt <= maxRetries) {
           const delayMs = this.retryBaseDelayMs * 2 ** (attempt - 1)
-          await sleepWithSignal(delayMs, request.signal)
+          try {
+            await sleepWithSignal(delayMs, request.signal)
+          } catch (err) {
+            if (err instanceof DownloadCancelledError) {
+              throw new DownloadCancelledError(await statSize(paths.partPath))
+            }
+            throw err
+          }
         }
       }
 
@@ -679,7 +687,12 @@ export class ResumableDownloader {
       const items: CacheEntryInfo[] = []
       for (const entry of entries) {
         if (!entry.isFile() || entry.name.endsWith('.meta.json')) continue
-        const fullPath = resolveContainedPath(this.cacheDir, entry.name)
+        let fullPath: string
+        try {
+          fullPath = resolveContainedPath(this.cacheDir, entry.name)
+        } catch {
+          continue
+        }
         const st = await fs.stat(fullPath)
         const isPart = entry.name.endsWith('.part')
         const isBackup = entry.name.endsWith('.old') || entry.name.endsWith('.backup')
@@ -752,6 +765,18 @@ export class ResumableDownloader {
         }
       } catch {
         // Ignore already-deleted files.
+      }
+    }
+
+    if (options.clearAll) {
+      for (const metaFile of await fs.readdir(this.cacheDir).catch(() => [])) {
+        if (!metaFile.endsWith('.meta.json')) continue
+        try {
+          const metaPath = resolveContainedPath(this.cacheDir, metaFile)
+          await fs.rm(metaPath, { force: true })
+        } catch {
+          // Ignore unsafe or already-deleted meta files.
+        }
       }
     }
 

@@ -70,11 +70,20 @@ export const catalogSearch = atom<string>('')
 export const catalogCategory = atom<CatalogFilterCategory>('all')
 export const catalogShowAll = atom<boolean>(false)
 
+export interface CommandPreviewRequestParams {
+  cliId: string
+  action: 'install' | 'update' | 'uninstall'
+  version?: string
+  channel?: string
+}
+
 // In-place card drawers (keyed by cliId so background progress never closes them)
 export const openCommandCliIds = atom<Record<string, boolean>>({})
 export const commandPreviewsByCli = atom<Record<string, CommandPreviewEntry>>({})
 export const commandLoadingCliIds = atom<Record<string, boolean>>({})
 export const commandErrorByCli = atom<Record<string, string>>({})
+const lastCommandParamsByCli = atom<Record<string, CommandPreviewRequestParams>>({})
+const commandRequestSeqByCli = new Map<string, number>()
 
 export const openInstallCliIds = atom<Record<string, boolean>>({})
 export const installOptionsByCli = atom<Record<string, InstallOptionsDraft>>({})
@@ -205,12 +214,14 @@ export function setJobLogsOpen(jobId: string, open: boolean): void {
   update(openLogJobIds, (prev) => ({ ...prev, [jobId]: open }))
 }
 
-export async function refreshState(): Promise<void> {
+export async function refreshState(signal?: AbortSignal): Promise<void> {
   try {
     set(headerError, null)
     const state = await plugin.request('cli.getState')
+    if (signal?.aborted) return
     applyManagerState(state)
   } catch (err) {
+    if (signal?.aborted) return
     set(headerError, err instanceof Error ? err.message : String(err))
   }
 }
@@ -246,6 +257,28 @@ export async function checkAllUpdates(): Promise<void> {
   }
 }
 
+function clearCommandPreviewForCli(cliId: string): void {
+  update(commandPreviewsByCli, (prev) => {
+    if (!(cliId in prev)) return prev
+    const copy = { ...prev }
+    delete copy[cliId]
+    return copy
+  })
+  update(commandErrorByCli, (prev) => {
+    if (!(cliId in prev)) return prev
+    const copy = { ...prev }
+    delete copy[cliId]
+    return copy
+  })
+}
+
+async function refreshOpenCommandPreview(cliId: string): Promise<void> {
+  if (!read(openCommandCliIds)[cliId]) return
+  const lastParams = read(lastCommandParamsByCli)[cliId]
+  if (!lastParams) return
+  await toggleCommandPreview({ ...lastParams, forceOpen: true })
+}
+
 export async function updatePerCliProxy(cliId: string, override: CliProxyOverride): Promise<void> {
   update(cardActionErrorByCli, (prev) => {
     const copy = { ...prev }
@@ -257,6 +290,8 @@ export async function updatePerCliProxy(cliId: string, override: CliProxyOverrid
       perCliProxy: { [cliId]: override }
     })
     applyManagerState(res.state)
+    clearCommandPreviewForCli(cliId)
+    await refreshOpenCommandPreview(cliId)
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: msg }))
@@ -338,7 +373,14 @@ export async function toggleCommandPreview(params: {
     return
   }
 
+  const seq = (commandRequestSeqByCli.get(cliId) ?? 0) + 1
+  commandRequestSeqByCli.set(cliId, seq)
+
   update(openCommandCliIds, (prev) => ({ ...prev, [cliId]: true }))
+  update(lastCommandParamsByCli, (prev) => ({
+    ...prev,
+    [cliId]: { cliId, action, version: params.version, channel: params.channel }
+  }))
   update(commandLoadingCliIds, (prev) => ({ ...prev, [cliId]: true }))
   update(commandErrorByCli, (prev) => {
     const copy = { ...prev }
@@ -361,12 +403,16 @@ export async function toggleCommandPreview(params: {
       payload.channel = params.channel.trim()
     }
     const preview = await plugin.request('cli.getCommandPreview', payload)
+    if (commandRequestSeqByCli.get(cliId) !== seq) return
     update(commandPreviewsByCli, (prev) => ({ ...prev, [cliId]: preview }))
   } catch (err) {
+    if (commandRequestSeqByCli.get(cliId) !== seq) return
     const msg = err instanceof Error ? err.message : String(err)
     update(commandErrorByCli, (prev) => ({ ...prev, [cliId]: msg }))
   } finally {
-    update(commandLoadingCliIds, (prev) => ({ ...prev, [cliId]: false }))
+    if (commandRequestSeqByCli.get(cliId) === seq) {
+      update(commandLoadingCliIds, (prev) => ({ ...prev, [cliId]: false }))
+    }
   }
 }
 
@@ -387,6 +433,7 @@ export function updateInstallOptions(cliId: string, patch: Partial<InstallOption
       [cliId]: { ...current, ...patch }
     }
   })
+  clearCommandPreviewForCli(cliId)
 }
 
 export function toggleInstallDrawer(item: CliItemState): void {
@@ -451,6 +498,17 @@ export async function saveProxySettings(): Promise<void> {
     set(settingsDirty, false)
     set(settingsDraft, toSettingsDraft(res.settings))
     applyManagerState(res.state)
+    // Reset stale previews and diagnostics that depend on the old proxy/mirror config.
+    set(commandPreviewsByCli, {})
+    set(commandErrorByCli, {})
+    set(proxyTestOutput, null)
+    set(proxyTestError, null)
+    const openCmds = read(openCommandCliIds)
+    for (const [cliId, isOpen] of Object.entries(openCmds)) {
+      if (isOpen) {
+        void refreshOpenCommandPreview(cliId)
+      }
+    }
     set(settingsFeedback, { tone: 'success', message: t.settingsSaved })
   } catch (err) {
     set(settingsFeedback, {
@@ -477,10 +535,34 @@ export async function runProxyTest(): Promise<void> {
     )
     set(proxyTestOutput, res)
   } catch (err) {
+    set(proxyTestOutput, null)
     set(proxyTestError, err instanceof Error ? err.message : String(err))
   } finally {
     set(proxyTesting, false)
   }
+}
+
+function applyUpdatedCache(cache: CliManagerState['cache']): void {
+  const current = read(managerState)
+  if (!current) return
+  const partialByCli = new Map<string, { bytes: number; totalBytes: number | null }>()
+  for (const c of cache) {
+    if (c.kind !== 'partial') continue
+    const existing = partialByCli.get(c.cliId)
+    if (!existing || c.bytes > existing.bytes) {
+      partialByCli.set(c.cliId, { bytes: c.bytes, totalBytes: c.totalBytes })
+    }
+  }
+  const items = current.items.map((item) => {
+    const partial = partialByCli.get(item.id) ?? null
+    return {
+      ...item,
+      hasPartialDownload: partial !== null && partial.bytes > 0,
+      partialBytes: partial?.bytes ?? 0,
+      totalBytes: partial?.totalBytes ?? null
+    }
+  })
+  set(managerState, { ...current, items, cache })
 }
 
 export async function removeCacheEntry(id: string): Promise<void> {
@@ -488,10 +570,7 @@ export async function removeCacheEntry(id: string): Promise<void> {
   set(cacheFeedback, null)
   try {
     const res = await plugin.request('cli.clearCache', { ids: [id] })
-    const current = read(managerState)
-    if (current) {
-      set(managerState, { ...current, cache: res.cache })
-    }
+    applyUpdatedCache(res.cache)
     const t = getStrings(getEffectiveLocale())
     set(cacheFeedback, {
       tone: 'success',
@@ -530,10 +609,7 @@ export async function clearAllCache(): Promise<void> {
   try {
     const res = await plugin.request('cli.clearCache', { clearAll: true })
     set(confirmClearAllCache, false)
-    const current = read(managerState)
-    if (current) {
-      set(managerState, { ...current, cache: res.cache })
-    }
+    applyUpdatedCache(res.cache)
     const t = getStrings(getEffectiveLocale())
     set(cacheFeedback, {
       tone: 'success',
@@ -552,11 +628,13 @@ export async function clearAllCache(): Promise<void> {
 export function setupPanelSubscriptions(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('cli.job.progress', ({ job }) => {
+      if (ctx.signal.aborted) return
       upsertJobProgress(job)
     }),
     plugin.on('cli.state.changed', () => {
-      void refreshState()
+      if (ctx.signal.aborted) return
+      void refreshState(ctx.signal)
     })
   )
-  void refreshState()
+  void refreshState(ctx.signal)
 }

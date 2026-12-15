@@ -38,8 +38,7 @@ export const PROXY_ENV_KEYS = [
   'https_proxy',
   'all_proxy',
   'npm_config_proxy',
-  'npm_config_https_proxy',
-  'GROK_PROXY_URL'
+  'npm_config_https_proxy'
 ] as const
 
 export interface EffectiveProxyResolution {
@@ -346,7 +345,6 @@ export function resolveEffectiveProxy(
         no_proxy: noProxy,
         npm_config_proxy: proxyUrl,
         npm_config_https_proxy: proxyUrl,
-        GROK_PROXY_URL: proxyUrl,
         UV_HTTP_TIMEOUT: '120'
       }
     }
@@ -366,7 +364,6 @@ export function resolveEffectiveProxy(
       all_proxy: '',
       npm_config_proxy: '',
       npm_config_https_proxy: '',
-      GROK_PROXY_URL: '',
       UV_HTTP_TIMEOUT: '120'
     }
   }

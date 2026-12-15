@@ -34,7 +34,8 @@ import {
   type Locale,
   npmMirrorLabel,
   proxyModeLabel,
-  pypiMirrorLabel
+  pypiMirrorLabel,
+  redactDisplayProxyUrl
 } from '../i18n.ts'
 import {
   cacheBusy,
@@ -135,7 +136,7 @@ export function ProxyCacheTab({ state, locale }: ProxyCacheTabProps) {
         key="proxy-settings-card"
         title={t.proxySettingsTitle}
         description={t.systemProxyDetected(
-          state.systemProxy.proxyUrl,
+          redactDisplayProxyUrl(state.systemProxy.proxyUrl),
           state.systemProxy.source,
           state.systemProxy.enabled
         )}

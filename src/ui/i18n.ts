@@ -38,6 +38,13 @@ export function formatSpeed(bytesPerSec: number | null): string | null {
   return `${(bytesPerSec / 1024).toFixed(1)} KB/s`
 }
 
+export function redactDisplayProxyUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  return trimmed.replace(/(https?|socks5h?):\/\/([^/@\s]+)@/gi, '$1://***@')
+}
+
 export function formatProxySummary(
   settings: ProxySettings,
   systemProxy: { enabled: boolean; proxyUrl: string | null },
@@ -47,14 +54,15 @@ export function formatProxySummary(
     return locale === 'zh' ? '直连' : 'Direct'
   }
   if (settings.mode === 'custom') {
-    const url = settings.customProxyUrl.trim()
+    const url = redactDisplayProxyUrl(settings.customProxyUrl)
     if (!url) {
       return locale === 'zh' ? '自定义代理 (未配置)' : 'Custom proxy (unset)'
     }
     return locale === 'zh' ? `自定义代理 ${url}` : `Custom proxy ${url}`
   }
-  if (systemProxy.enabled && systemProxy.proxyUrl) {
-    return locale === 'zh' ? `系统代理 ${systemProxy.proxyUrl}` : `System proxy ${systemProxy.proxyUrl}`
+  const sysUrl = redactDisplayProxyUrl(systemProxy.proxyUrl)
+  if (systemProxy.enabled && sysUrl) {
+    return locale === 'zh' ? `系统代理 ${sysUrl}` : `System proxy ${sysUrl}`
   }
   return locale === 'zh' ? '系统代理 (直连)' : 'System proxy (direct)'
 }
@@ -272,6 +280,8 @@ export interface UiStrings {
   directLabel: string
   attemptLabel: (attempt: number, max: number) => string
   logsTitle: (count: number) => string
+  jobProgressLabel: (name: string) => string
+  jobLogsLabel: (name: string) => string
   proxySettingsTitle: string
   systemProxyDetected: (url: string | null, source: string, enabled: boolean) => string
   proxyModeField: string
@@ -372,6 +382,8 @@ const EN_STRINGS: UiStrings = {
   directLabel: 'Direct',
   attemptLabel: (attempt, max) => `Attempt ${attempt}/${max}`,
   logsTitle: (count) => `Execution Logs (${count})`,
+  jobProgressLabel: (name) => `${name} job progress`,
+  jobLogsLabel: (name) => `${name} job logs`,
   proxySettingsTitle: 'Proxy & Mirror Settings',
   systemProxyDetected: (url, source, enabled) =>
     enabled && url
@@ -475,6 +487,8 @@ const ZH_STRINGS: UiStrings = {
   directLabel: '直连',
   attemptLabel: (attempt, max) => `尝试 ${attempt}/${max}`,
   logsTitle: (count) => `执行日志 (${count})`,
+  jobProgressLabel: (name) => `${name} 任务进度`,
+  jobLogsLabel: (name) => `${name} 任务日志`,
   proxySettingsTitle: '代理与镜像设置',
   systemProxyDetected: (url, source, enabled) =>
     enabled && url ? `检测到系统代理: ${url} (${source})` : `未检测到系统代理 (${source})`,

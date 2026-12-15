@@ -51,7 +51,7 @@ import {
   validateProxyUrl
 } from './proxy.ts'
 
-const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$/
+const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$/
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'downloading', 'verifying', 'installing'])
 const SETTINGS_STORAGE_KEY = 'cli_manager_settings_v1'
@@ -137,7 +137,9 @@ export class CliManagerEngine {
           this.settings = sanitizeStoredSettings(raw as Record<string, unknown>)
         }
       } catch (err) {
-        this.events.onLog?.(`Failed to load stored settings: ${String(err)}`)
+        this.events.onLog?.(
+          redactProxySecretsInText(`Failed to load stored settings: ${String(err)}`)
+        )
       }
     }
     this.systemProxy = await this.detectSysProxyFn({
@@ -741,7 +743,7 @@ export class CliManagerEngine {
       { target: 'github', url: 'https://api.github.com' },
       { target: 'npm', url: 'https://registry.npmjs.org' },
       { target: 'pypi', url: 'https://pypi.org/simple' },
-      { target: 'xai', url: 'https://x.ai/cli' }
+      { target: 'xai', url: 'https://x.ai/cli/stable' }
     ]
 
     const directResolution = resolveEffectiveProxy(
@@ -767,10 +769,12 @@ export class CliManagerEngine {
 
     const results = await Promise.all(
       targets.map(async ({ target, url }): Promise<ProxyProbeResult> => {
-        const directProbe = await this.probeSingle(url, null, directEnv)
-        const proxyProbe = candidateProxyUrl
-          ? await this.probeSingle(url, candidateProxyUrl, proxyEnv)
-          : { ok: false, ms: null, status: null, error: 'No proxy configured' }
+        const [directProbe, proxyProbe] = await Promise.all([
+          this.probeSingle(url, null, directEnv),
+          candidateProxyUrl
+            ? this.probeSingle(url, candidateProxyUrl, proxyEnv)
+            : Promise.resolve({ ok: false, ms: null, status: null, error: 'No proxy configured' })
+        ])
 
         return {
           target,
@@ -1044,7 +1048,10 @@ export class CliManagerEngine {
       items,
       jobs: jobList,
       settings: cloneSettings(this.settings),
-      systemProxy: { ...this.systemProxy },
+      systemProxy: {
+        ...this.systemProxy,
+        proxyUrl: redactProxyUrl(this.systemProxy.proxyUrl)
+      },
       cache: this.cache.map((c) => ({ ...c }))
     })
   }

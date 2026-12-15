@@ -8,7 +8,9 @@ import {
   type AdapterDeps,
   type ExecResult,
   type FetchResponseLike,
+  findBinaryOnPath,
   resolveNpmInstallPlan,
+  resolveWindowsCommandInvocation,
   selectGithubReleaseAsset
 } from './adapters.ts'
 import { CLI_CATALOG } from './catalog.ts'
@@ -546,6 +548,161 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
       const un = await engine.startAction({ cliId: 'aider', action: 'uninstall' })
       const settledUn = await engine.waitForJob(un.job.jobId)
       assert.equal(settledUn?.status, 'completed')
+    })
+  })
+
+  test('Windows command resolution avoids EINVAL on .cmd/npm and blocks shell metacharacters', async () => {
+    await withTempHome(async (dir) => {
+      // 1) npm.cmd resolves directly to node + npm-cli.js when present alongside execPath
+      const fakeNodeDir = path.join(dir, 'nodejs')
+      const fakeNpmCli = path.join(fakeNodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+      await fs.mkdir(path.dirname(fakeNpmCli), { recursive: true })
+      await fs.writeFile(fakeNpmCli, '// npm-cli')
+      const fakeNodeExe = path.join(fakeNodeDir, 'node.exe')
+      await fs.writeFile(fakeNodeExe, '')
+
+      const npmInv = resolveWindowsCommandInvocation('npm.cmd', ['list', '-g', '--json'], {
+        platform: 'win32',
+        execPath: fakeNodeExe,
+        env: {}
+      })
+      assert.equal(npmInv.file, fakeNodeExe)
+      assert.deepEqual(npmInv.args, [fakeNpmCli, 'list', '-g', '--json'])
+      assert.equal(npmInv.windowsVerbatimArguments, false)
+
+      // 2) npm-generated .cmd shim resolves directly to node + target script
+      const npmBinDir = path.join(dir, 'npm')
+      const targetScript = path.join(npmBinDir, 'node_modules', 'openclaw', 'openclaw.mjs')
+      await fs.mkdir(path.dirname(targetScript), { recursive: true })
+      await fs.writeFile(targetScript, '// openclaw')
+      const shimCmd = path.join(npmBinDir, 'openclaw.cmd')
+      await fs.writeFile(
+        shimCmd,
+        '@ECHO off\r\nendLocal & "%_prog%"  "%dp0%\\node_modules\\openclaw\\openclaw.mjs" %*\r\n'
+      )
+
+      const shimInv = resolveWindowsCommandInvocation(shimCmd, ['--version'], {
+        platform: 'win32',
+        execPath: fakeNodeExe,
+        env: {}
+      })
+      assert.equal(shimInv.file, fakeNodeExe)
+      assert.deepEqual(shimInv.args, [targetScript, '--version'])
+
+      // 3) Generic .cmd falls back to ComSpec with strict metacharacter rejection
+      const customCmd = path.join(dir, 'custom tool.cmd')
+      await fs.writeFile(customCmd, '@echo ok\r\n')
+      const cmdInv = resolveWindowsCommandInvocation(customCmd, ['--version'], {
+        platform: 'win32',
+        execPath: fakeNodeExe,
+        comSpec: 'C:\\Windows\\System32\\cmd.exe',
+        env: {}
+      })
+      assert.equal(cmdInv.file, 'C:\\Windows\\System32\\cmd.exe')
+      assert.equal(cmdInv.windowsVerbatimArguments, true)
+      assert.equal(cmdInv.args[0], '/d')
+      assert.equal(cmdInv.args[1], '/s')
+      assert.equal(cmdInv.args[2], '/c')
+
+      for (const dangerous of ['foo&calc', 'foo|whoami', '%TEMP%', 'a>b', 'a"b', 'a\nb']) {
+        assert.throws(
+          () =>
+            resolveWindowsCommandInvocation(customCmd, [dangerous], {
+              platform: 'win32',
+              execPath: fakeNodeExe,
+              env: {}
+            }),
+          (err) => err instanceof PluginActionError && err.code === 'invalid_params'
+        )
+      }
+    })
+  })
+
+  test('Windows binary ranking, desktop version files/subdirs, Grok x.ai/cli/stable pointer, and state proxy redaction', async () => {
+    await withTempHome(async (homeDir) => {
+      const localAppData = path.join(homeDir, 'LocalAppData')
+      const appData = path.join(homeDir, 'AppData')
+
+      // Antigravity plain text `version` file + orca-opencode versioned subdir `2.5.1`
+      await fs.mkdir(path.join(localAppData, 'Programs', 'antigravity'), { recursive: true })
+      await fs.writeFile(path.join(localAppData, 'Programs', 'antigravity', 'version'), '44.9.1\n')
+      await fs.mkdir(path.join(appData, 'orca', 'agent-runtimes', 'opencode', '2.5.1'), {
+        recursive: true
+      })
+
+      const dl = new ResumableDownloader({ cacheDir: path.join(homeDir, 'cache') })
+      const deps: AdapterDeps = {
+        platform: 'win32',
+        arch: 'x64',
+        homeDir,
+        env: { LOCALAPPDATA: localAppData, APPDATA: appData },
+        downloader: dl,
+        execFile: async (file, args) => {
+          if (file === 'where.exe' && args[0] === 'openclaw') {
+            return {
+              exitCode: 0,
+              stdout:
+                'C:\\Users\\Admin\\AppData\\Roaming\\npm\\openclaw\r\nC:\\Users\\Admin\\AppData\\Roaming\\npm\\openclaw.cmd\r\n',
+              stderr: ''
+            }
+          }
+          if (file === 'where.exe' && args[0] === 'copilot') {
+            return {
+              exitCode: 0,
+              stdout:
+                'C:\\VSCode\\bin\\copilot-shim\\copilot\r\nC:\\VSCode\\bin\\copilot-shim\\copilot.exe\r\n',
+              stderr: ''
+            }
+          }
+          return { exitCode: 1, stdout: '', stderr: '' }
+        },
+        fetch: async (url) => {
+          if (url === 'https://x.ai/cli/stable') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({}),
+              text: async () => '1.0.112\n'
+            }
+          }
+          return makeJsonResponse({}, 404)
+        }
+      }
+
+      // where.exe prefers .cmd over extensionless bash shim on Windows
+      const openclawBin = await findBinaryOnPath(['openclaw'], deps)
+      assert.equal(openclawBin, 'C:\\Users\\Admin\\AppData\\Roaming\\npm\\openclaw.cmd')
+
+      const engine = new CliManagerEngine({
+        downloader: dl,
+        detectSystemProxy: async () => ({
+          enabled: true,
+          proxyUrl: 'http://secretuser:secretpass@127.0.0.1:10808',
+          source: 'env'
+        }),
+        adapterDeps: deps
+      })
+
+      const state = await engine.scanInstalled()
+      // systemProxy in IPC state must be redacted
+      assert.equal(state.systemProxy.proxyUrl, 'http://***@127.0.0.1:10808')
+
+      const byId = new Map(state.items.map((i) => [i.id, i]))
+      assert.equal(byId.get('antigravity')?.installedVersion, '44.9.1')
+      assert.equal(byId.get('orca-opencode')?.installedVersion, '2.5.1')
+      assert.equal(byId.get('copilot')?.installed, false)
+
+      // Grok update check resolves official x.ai/cli/stable pointer
+      const checked = await engine.checkUpdates({ cliIds: ['grok'] })
+      assert.equal(checked.warnings.length, 0)
+      const grokItem = checked.state.items.find((i) => i.id === 'grok')
+      assert.equal(grokItem?.latestVersion, '1.0.112')
+
+      // Reject dotted path-like prerelease version strings
+      await assert.rejects(
+        engine.startAction({ cliId: 'grok', action: 'install', version: '1.0.0-..bad' }),
+        (err) => err instanceof PluginActionError && err.code === 'invalid_params'
+      )
     })
   })
 })

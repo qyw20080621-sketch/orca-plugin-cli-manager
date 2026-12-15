@@ -28,7 +28,7 @@ export function assertNoForbiddenKeys(value: unknown, pathLabel = 'input'): void
   if (proto !== null && proto !== Object.prototype) {
     throw new PluginActionError('invalid_params', `${pathLabel} must be a plain object`)
   }
-  for (const key of Object.keys(value)) {
+  for (const key of Object.getOwnPropertyNames(value)) {
     if (FORBIDDEN_KEYS.has(key)) {
       throw new PluginActionError('invalid_params', `Forbidden key "${key}" in ${pathLabel}`)
     }

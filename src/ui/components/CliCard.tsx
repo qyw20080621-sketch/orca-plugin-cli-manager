@@ -484,7 +484,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
             </Row>
 
             <Progress
-              label={`${item.name} job progress`}
+              label={t.jobProgressLabel(item.name)}
               labelHidden
               value={job.percent ?? undefined}
             />
@@ -526,7 +526,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
                 onChange={(open) => setJobLogsOpen(job.jobId, open)}
               >
                 <CodeView
-                  label={`${item.name} job logs`}
+                  label={t.jobLogsLabel(item.name)}
                   code={job.logs.join('\n')}
                   language="text"
                   maxHeight="sm"

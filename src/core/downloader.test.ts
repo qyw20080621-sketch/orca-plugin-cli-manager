@@ -79,6 +79,22 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
       etag: '"abc-123"',
       acceptRanges: true
     })
+
+    // Proxy CONNECT + 206 Partial Content where Content-Range precedes Content-Length: 1
+    const range206 = [
+      'HTTP/1.1 200 Connection established',
+      '',
+      'HTTP/1.1 206 Partial Content',
+      'Content-Range: bytes 0-0/191944336',
+      'Content-Length: 1',
+      'ETag: "grok-etag"',
+      ''
+    ].join('\r\n')
+    assert.deepEqual(parseCurlHeaders(range206), {
+      totalBytes: 191944336,
+      etag: '"grok-etag"',
+      acceptRanges: true
+    })
   })
 
   test('fresh download verifies SHA-256 and promotes .part to verified file', async () => {
@@ -391,6 +407,22 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
 
         // Path traversal rejected
         await assert.rejects(dl.clearCache({ ids: ['../outside.txt'] }), /Unsafe cache file name/)
+
+        // Stray unsafe filename does not break listCache, and clearAll removes orphaned .meta.json
+        await fs.writeFile(path.join(dir, 'stray file with spaces.txt'), 'ignore')
+        await fs.writeFile(path.join(dir, 'valid.part'), 'abc')
+        await fs.writeFile(
+          path.join(dir, 'orphan.meta.json'),
+          JSON.stringify({ id: 'orphan', cliId: 'grok', fileName: 'orphan.bin' })
+        )
+        const listed = await dl.listCache()
+        assert.equal(listed.length, 1)
+        assert.equal(listed[0].fileName, 'valid.part')
+
+        await dl.clearCache({ clearAll: true })
+        const remaining = await fs.readdir(dir)
+        assert.equal(remaining.includes('orphan.meta.json'), false)
+        assert.equal(remaining.includes('valid.part'), false)
       })
     } finally {
       await srv.close()

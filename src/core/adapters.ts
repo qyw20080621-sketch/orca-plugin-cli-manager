@@ -1,4 +1,5 @@
 import { execFile as nodeExecFile } from 'node:child_process'
+import * as fsSync from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -6,7 +7,7 @@ import { promisify } from 'node:util'
 import type { CliActionKind, ProxySettings } from '../protocol.ts'
 import type { CliCatalogEntry } from './catalog.ts'
 import type { DownloadProgressInfo, ResumableDownloader } from './downloader.ts'
-import { normalizeVersionString, PluginActionError } from './json.ts'
+import { compareVersions, normalizeVersionString, PluginActionError } from './json.ts'
 import {
   buildChildEnv,
   type EffectiveProxyResolution,
@@ -86,13 +87,165 @@ export interface ActionExecutionResult {
   resumable: boolean
 }
 
+const UNSAFE_CMD_METACHAR_RE = /[&|<>^%!"\r\n\0]/
+const SEMVER_DIR_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+
+export interface ResolvedCommandInvocation {
+  file: string
+  args: string[]
+  windowsVerbatimArguments: boolean
+}
+
+function findNpmCliJs(file: string, execPath: string, env: NodeJS.ProcessEnv): string | null {
+  const candidates: string[] = []
+  if (path.isAbsolute(file)) {
+    candidates.push(path.join(path.dirname(file), 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+  }
+  candidates.push(path.join(path.dirname(execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+
+  const pathEnv = env.PATH ?? env.Path ?? ''
+  for (const dir of pathEnv.split(';')) {
+    const trimmed = dir.trim()
+    if (!trimmed) continue
+    candidates.push(path.join(trimmed, 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (fsSync.existsSync(candidate) && fsSync.statSync(candidate).isFile()) {
+        return candidate
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null
+}
+
+function resolveNpmCmdShimScript(cmdPath: string): string | null {
+  try {
+    const st = fsSync.statSync(cmdPath)
+    if (!st.isFile() || st.size > 16_384) return null
+    const content = fsSync.readFileSync(cmdPath, 'utf8')
+    const match =
+      content.match(/"%_prog%"\s+"%dp0%\\([^"]+)"/i) ??
+      content.match(/"node(?:\.exe)?"\s+"%~dp0\\([^"]+)"/i)
+    if (!match) return null
+    const baseDir = path.resolve(path.dirname(cmdPath))
+    const resolved = path.resolve(baseDir, match[1])
+    if (!resolved.toLowerCase().startsWith((baseDir + path.sep).toLowerCase())) {
+      return null
+    }
+    if (fsSync.existsSync(resolved) && fsSync.statSync(resolved).isFile()) {
+      return resolved
+    }
+  } catch {
+    // Fall back to ComSpec execution.
+  }
+  return null
+}
+
+function quoteCmdToken(token: string): string {
+  if (token === '' || /[\s()]/.test(token)) {
+    return `"${token}"`
+  }
+  return token
+}
+
+/**
+ * Safely resolves Windows `.cmd` / `.bat` / `npm` invocations without `shell: true`:
+ * 1. `npm` / `npm.cmd` -> `node.exe <npm-cli.js> ...args`
+ * 2. npm-generated `.cmd` shims -> `node.exe <shim-target.js> ...args`
+ * 3. Other `.cmd` / `.bat` -> `cmd.exe /d /s /c ...` ONLY after rejecting all shell metacharacters.
+ */
+export function resolveWindowsCommandInvocation(
+  file: string,
+  args: readonly string[],
+  options: {
+    platform?: NodeJS.Platform
+    execPath?: string
+    comSpec?: string
+    env?: NodeJS.ProcessEnv
+  } = {}
+): ResolvedCommandInvocation {
+  const platform = options.platform ?? process.platform
+  if (platform !== 'win32') {
+    return { file, args: [...args], windowsVerbatimArguments: false }
+  }
+
+  const execPath = options.execPath ?? process.execPath
+  const env = options.env ?? process.env
+  const comSpec = options.comSpec ?? env.ComSpec ?? env.COMSPEC ?? 'cmd.exe'
+
+  let resolvedFile = file
+  if (path.isAbsolute(resolvedFile) && !path.extname(resolvedFile)) {
+    if (fsSync.existsSync(`${resolvedFile}.exe`)) {
+      resolvedFile = `${resolvedFile}.exe`
+    } else if (fsSync.existsSync(`${resolvedFile}.cmd`)) {
+      resolvedFile = `${resolvedFile}.cmd`
+    }
+  }
+
+  const baseLower = path.basename(resolvedFile).toLowerCase()
+  if (baseLower === 'npm' || baseLower === 'npm.cmd') {
+    const npmCliJs = findNpmCliJs(resolvedFile, execPath, env)
+    if (npmCliJs) {
+      return {
+        file: execPath,
+        args: [npmCliJs, ...args],
+        windowsVerbatimArguments: false
+      }
+    }
+  }
+
+  if (/\.(cmd|bat)$/i.test(resolvedFile)) {
+    if (path.isAbsolute(resolvedFile)) {
+      const shimScript = resolveNpmCmdShimScript(resolvedFile)
+      if (shimScript) {
+        return {
+          file: execPath,
+          args: [shimScript, ...args],
+          windowsVerbatimArguments: false
+        }
+      }
+    }
+
+    if (UNSAFE_CMD_METACHAR_RE.test(resolvedFile)) {
+      throw new PluginActionError(
+        'invalid_params',
+        `Refusing to execute Windows batch command with unsafe characters: ${resolvedFile}`
+      )
+    }
+    for (const arg of args) {
+      if (UNSAFE_CMD_METACHAR_RE.test(arg)) {
+        throw new PluginActionError(
+          'invalid_params',
+          'Refusing to pass unsafe shell metacharacters to Windows batch command'
+        )
+      }
+    }
+
+    const commandLine = `"${[quoteCmdToken(resolvedFile), ...args.map(quoteCmdToken)].join(' ')}"`
+    return {
+      file: comSpec,
+      args: ['/d', '/s', '/c', commandLine],
+      windowsVerbatimArguments: true
+    }
+  }
+
+  return { file: resolvedFile, args: [...args], windowsVerbatimArguments: false }
+}
+
 export function createDefaultExecFile(): AdapterDeps['execFile'] {
   return async (file, args, options) => {
+    const env = options?.env ?? process.env
+    const resolved = resolveWindowsCommandInvocation(file, args, { env })
     try {
-      const res = await execFileAsync(file, [...args], {
+      const res = await execFileAsync(resolved.file, resolved.args, {
         encoding: 'utf8',
         windowsHide: true,
-        env: options?.env ?? process.env,
+        windowsVerbatimArguments: resolved.windowsVerbatimArguments,
+        env,
         timeout: options?.timeoutMs ?? 60_000,
         signal: options?.signal,
         cwd: options?.cwd,
@@ -343,6 +496,16 @@ export function matchesPlatformTokens(
   return true
 }
 
+function rankWindowsBinaryCandidate(candidatePath: string): number {
+  const lower = candidatePath.toLowerCase()
+  const shimPenalty = lower.includes('copilot-shim') ? 100 : 0
+  if (lower.endsWith('.exe')) return shimPenalty + 0
+  if (lower.endsWith('.cmd')) return shimPenalty + 1
+  if (lower.endsWith('.bat')) return shimPenalty + 2
+  if (lower.endsWith('.com')) return shimPenalty + 3
+  return shimPenalty + 10
+}
+
 export async function findBinaryOnPath(
   binaryNames: readonly string[],
   deps: AdapterDeps
@@ -352,11 +515,35 @@ export async function findBinaryOnPath(
     try {
       const res = await deps.execFile(locator, [bin], { env: deps.env, timeoutMs: 4000 })
       if (res.exitCode === 0 && res.stdout.trim()) {
-        const firstLine = res.stdout.split(/\r?\n/).find((l) => l.trim().length > 0)
-        if (firstLine) return firstLine.trim()
+        const lines = res.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0)
+        if (lines.length > 0) {
+          if (deps.platform === 'win32') {
+            lines.sort((a, b) => rankWindowsBinaryCandidate(a) - rankWindowsBinaryCandidate(b))
+          }
+          return lines[0]
+        }
       }
     } catch {
       // Ignore missing locator or binary.
+    }
+
+    if (deps.platform === 'win32') {
+      const knownCandidates: string[] = []
+      if (deps.env.APPDATA) {
+        knownCandidates.push(path.join(deps.env.APPDATA, 'npm', `${bin}.cmd`))
+      }
+      knownCandidates.push(
+        path.join(deps.homeDir, '.local', 'bin', `${bin}.exe`),
+        path.join(deps.homeDir, '.grok', 'bin', `${bin}.exe`)
+      )
+      for (const candidate of knownCandidates) {
+        if (await fileExists(candidate)) {
+          return candidate
+        }
+      }
     }
   }
   return null
@@ -554,32 +741,38 @@ export async function scanNpmEntry(
   deps: AdapterDeps
 ): Promise<ScanOutcome> {
   const pkgVersion = npmGlobals.get(entry.packageOrRepo) ?? null
-  const binPath = await findBinaryOnPath(entry.binaryNames, deps)
+  const rawBinPath = await findBinaryOnPath(entry.binaryNames, deps)
+  const isCopilotShim = Boolean(rawBinPath && /copilot-shim/i.test(rawBinPath))
 
-  if (!pkgVersion && !binPath) {
+  if (!pkgVersion && !rawBinPath) {
     return { installed: false, installedVersion: null, installedPath: null }
   }
 
-  if (binPath) {
-    const { version: cliVer, output } = await readBinaryVersion(binPath, deps)
-    // Detect VS Code's fake copilot-shim (prints "... was not found" when Copilot CLI is absent).
-    if (/was not found/i.test(output) || /copilot-shim/i.test(binPath)) {
-      if (!pkgVersion) {
-        return { installed: false, installedVersion: null, installedPath: null }
-      }
-    }
+  if (pkgVersion) {
     return {
-      installed: Boolean(pkgVersion || cliVer),
-      installedVersion: pkgVersion ?? cliVer,
-      installedPath: binPath
+      installed: true,
+      installedVersion: pkgVersion,
+      installedPath: isCopilotShim ? null : rawBinPath
     }
   }
 
-  return {
-    installed: Boolean(pkgVersion),
-    installedVersion: pkgVersion,
-    installedPath: null
+  if (rawBinPath) {
+    if (isCopilotShim) {
+      return { installed: false, installedVersion: null, installedPath: null }
+    }
+    const { version: cliVer, output } = await readBinaryVersion(rawBinPath, deps)
+    // Detect VS Code's fake copilot-shim or missing-CLI stubs printing "... was not found".
+    if (/was not found/i.test(output)) {
+      return { installed: false, installedVersion: null, installedPath: null }
+    }
+    return {
+      installed: Boolean(cliVer),
+      installedVersion: cliVer,
+      installedPath: cliVer ? rawBinPath : null
+    }
   }
+
+  return { installed: false, installedVersion: null, installedPath: null }
 }
 
 export async function scanUvBatch(deps: AdapterDeps): Promise<Map<string, string>> {
@@ -662,6 +855,31 @@ async function scanDesktopEntry(entry: CliCatalogEntry, deps: AdapterDeps): Prom
   }
 
   if (!version) {
+    try {
+      const rawVer = await fs.readFile(path.join(dirPath, 'version'), 'utf8')
+      version = normalizeVersionString(rawVer)
+    } catch {
+      // Plain text version file optional.
+    }
+  }
+
+  if (!version) {
+    try {
+      const subEntries = await fs.readdir(dirPath, { withFileTypes: true })
+      const semverDirs = subEntries
+        .filter((d) => d.isDirectory() && SEMVER_DIR_RE.test(d.name))
+        .map((d) => d.name)
+        .sort((a, b) => compareVersions(b, a))
+      if (semverDirs.length > 0) {
+        version = normalizeVersionString(semverDirs[0])
+      }
+    } catch {
+      // Ignore directory listing errors.
+    }
+  }
+
+  // Only probe CLI-only managed runtimes (never launch Electron GUI executables with --version).
+  if (!version && entry.id === 'orca-opencode') {
     const exeName = deps.platform === 'win32' ? `${entry.binaryNames[0]}.exe` : entry.binaryNames[0]
     const candidateBin = path.join(dirPath, exeName)
     if (await fileExists(candidateBin)) {
@@ -706,34 +924,43 @@ export async function scanAllCatalog(
 function selectGrokPlatformToken(platform: NodeJS.Platform, arch: string): {
   osToken: string
   archToken: string
+  legacyArchToken: string
   ext: string
 } {
   const osToken =
     platform === 'win32' ? 'windows' : platform === 'darwin' ? 'darwin' : 'linux'
-  const archToken = arch === 'arm64' ? 'arm64' : 'x64'
+  const archToken = arch === 'arm64' ? 'aarch64' : 'x86_64'
+  const legacyArchToken = arch === 'arm64' ? 'arm64' : 'x64'
   const ext = platform === 'win32' ? '.exe' : ''
-  return { osToken, archToken, ext }
+  return { osToken, archToken, legacyArchToken, ext }
 }
 
 async function resolveGrokManifest(
   channel: string,
   proxy: EffectiveProxyResolution,
   deps: AdapterDeps,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  pinnedVersion?: string
 ): Promise<{ version: string | null; url: string | null; sha256: string | null }> {
   const childEnv = buildChildEnv(deps.env, proxy)
-  const { osToken, archToken, ext } = selectGrokPlatformToken(deps.platform, deps.arch)
+  const { osToken, archToken, legacyArchToken, ext } = selectGrokPlatformToken(
+    deps.platform,
+    deps.arch
+  )
   const platformKey = `${osToken}-${archToken}`
+  const legacyPlatformKey = `${osToken}-${legacyArchToken}`
   const gcsBase = 'https://storage.googleapis.com/grok-build-public-artifacts/cli'
-  const candidates = [
-    `https://x.ai/cli/manifest.json?channel=${encodeURIComponent(channel)}`,
-    `${gcsBase}/${encodeURIComponent(channel)}/manifest.json`,
-    `${gcsBase}/${encodeURIComponent(channel)}/latest`
+  const primaryBase = 'https://x.ai/cli'
+  const encodedChannel = encodeURIComponent(channel)
+  const candidates: readonly { url: string; baseUrl: string }[] = [
+    { url: `${primaryBase}/${encodedChannel}`, baseUrl: primaryBase },
+    { url: `${gcsBase}/${encodedChannel}`, baseUrl: gcsBase },
+    { url: `${gcsBase}/${encodedChannel}/manifest.json`, baseUrl: gcsBase }
   ]
 
-  for (const url of candidates) {
+  for (const candidate of candidates) {
     try {
-      const res = await deps.fetch(url, {
+      const res = await deps.fetch(candidate.url, {
         proxyUrl: proxy.proxyUrl,
         env: childEnv,
         signal,
@@ -759,23 +986,28 @@ async function resolveGrokManifest(
           >
         }
         const ch = data.channels?.[channel] ?? data
-        const version = normalizeVersionString(ch.version ?? data.version ?? null)
-        const platObj = ch.platforms?.[platformKey] ?? data.platforms?.[platformKey]
+        const version = pinnedVersion ?? normalizeVersionString(ch.version ?? data.version ?? null)
+        const platObj =
+          ch.platforms?.[platformKey] ??
+          ch.platforms?.[legacyPlatformKey] ??
+          data.platforms?.[platformKey] ??
+          data.platforms?.[legacyPlatformKey]
         const dlUrl =
-          platObj?.url ??
-          ch.url ??
-          data.url ??
-          (version ? `${gcsBase}/${channel}/${version}/grok-${platformKey}${ext}` : null)
-        const sha256 = platObj?.sha256 ?? ch.sha256 ?? data.sha256 ?? null
+          (!pinnedVersion ? platObj?.url ?? ch.url ?? data.url : undefined) ??
+          (version ? `${candidate.baseUrl}/grok-${version}-${platformKey}${ext}` : null)
+        const sha256 = !pinnedVersion
+          ? platObj?.sha256 ?? ch.sha256 ?? data.sha256 ?? null
+          : null
         if (version || dlUrl) {
           return { version, url: dlUrl, sha256 }
         }
       } else {
-        const version = normalizeVersionString(text)
-        if (version) {
+        const pointerVersion = normalizeVersionString(text)
+        const targetVer = pinnedVersion ?? pointerVersion
+        if (targetVer) {
           return {
-            version,
-            url: `${gcsBase}/${channel}/${version}/grok-${platformKey}${ext}`,
+            version: targetVer,
+            url: `${candidate.baseUrl}/grok-${targetVer}-${platformKey}${ext}`,
             sha256: null
           }
         }
@@ -1116,9 +1348,34 @@ async function extractTarballToDir(
   }
   const res = await deps.execFile(tarCmd, args, { env: deps.env, timeoutMs: 60_000 })
   if (res.exitCode !== 0) {
+    if (deps.platform === 'win32' && tarballPath.toLowerCase().endsWith('.zip') && stripComponents === 0) {
+      // Safe Expand-Archive fallback: paths are passed strictly via env vars (zero shell interpolation).
+      const psRes = await deps.execFile(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Expand-Archive -LiteralPath $env:ORCA_ARCHIVE_SRC -DestinationPath $env:ORCA_ARCHIVE_DEST -Force'
+        ],
+        {
+          env: {
+            ...deps.env,
+            ORCA_ARCHIVE_SRC: tarballPath,
+            ORCA_ARCHIVE_DEST: destDir
+          },
+          timeoutMs: 60_000
+        }
+      )
+      if (psRes.exitCode === 0) {
+        return
+      }
+    }
     throw new PluginActionError(
       'action_failed',
-      `Failed to extract archive ${path.basename(tarballPath)}: ${res.stderr.trim() || res.stdout.trim()}`
+      redactProxySecretsInText(
+        `Failed to extract archive ${path.basename(tarballPath)}: ${res.stderr.trim() || res.stdout.trim()}`
+      )
     )
   }
 }
@@ -1358,7 +1615,7 @@ export async function executeCliAction(
 
     const channel = ctx.channel ?? 'stable'
     ctx.onPhase(`resolving grok (${channel})`, 'downloading')
-    const manifest = await resolveGrokManifest(channel, proxy, deps, signal)
+    const manifest = await resolveGrokManifest(channel, proxy, deps, signal, ctx.version)
 
     if (manifest.url) {
       const targetVer = ctx.version ?? manifest.version ?? channel

@@ -148,7 +148,8 @@ describe('proxy detection, validation, redaction, and env resolution', () => {
     assert.equal(grokProxy.isDirect, false)
     assert.equal(grokProxy.proxyUrl, 'http://user:pass@127.0.0.1:10808')
     assert.equal(grokProxy.redactedProxyUrl, 'http://***@127.0.0.1:10808')
-    assert.equal(grokProxy.envPatch.GROK_PROXY_URL, 'http://user:pass@127.0.0.1:10808')
+    assert.equal(grokProxy.envPatch.HTTPS_PROXY, 'http://user:pass@127.0.0.1:10808')
+    assert.equal(grokProxy.envPatch.GROK_PROXY_URL, undefined)
     assert.equal(grokProxy.envPatch.UV_HTTP_TIMEOUT, '120')
 
     const qoderDirect = resolveEffectiveProxy('qoder', settings, sysProxy)
@@ -159,13 +160,14 @@ describe('proxy detection, validation, redaction, and env resolution', () => {
         PATH: 'C:\\Windows\\System32',
         HTTP_PROXY: 'http://ambient:8888',
         HTTPS_PROXY: 'http://ambient:8888',
-        GROK_PROXY_URL: 'http://ambient:8888'
+        GROK_PROXY_URL: 'https://cli-chat-proxy.grok.com/v1'
       },
       qoderDirect
     )
     assert.equal(childEnv.HTTP_PROXY, undefined)
     assert.equal(childEnv.HTTPS_PROXY, undefined)
-    assert.equal(childEnv.GROK_PROXY_URL, undefined)
+    // GROK_PROXY_URL is Grok's enterprise API endpoint (not an HTTP forward proxy) and must be preserved.
+    assert.equal(childEnv.GROK_PROXY_URL, 'https://cli-chat-proxy.grok.com/v1')
     assert.equal(childEnv.npm_config_proxy, '')
     assert.equal(childEnv.UV_HTTP_TIMEOUT, '120')
   })

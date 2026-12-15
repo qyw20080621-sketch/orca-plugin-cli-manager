@@ -463,3 +463,113 @@ test('shows EmptyState when no CLIs are installed and navigates to Catalog on CT
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('redacts proxy credentials in UI, refreshes open command preview on proxy override change, and resets stale proxy diagnostics', async () => {
+  let state = createRichFixtureState({
+    settings: {
+      mode: 'custom',
+      customProxyUrl: 'http://alice:topsecret@127.0.0.1:10808',
+      noProxy: 'localhost,127.0.0.1,::1',
+      npmMirror: 'official',
+      customNpmRegistry: '',
+      pypiMirror: 'official',
+      customPypiIndexUrl: '',
+      perCliProxy: { codebuddy: 'direct', grok: 'proxy' },
+      maxRetries: 4,
+      timeoutSec: 300
+    },
+    systemProxy: {
+      enabled: true,
+      proxyUrl: 'http://bob:hunter2@127.0.0.1:10808',
+      source: 'env'
+    }
+  })
+
+  let failNextProxyTest = false
+  let previewCount = 0
+
+  const host = mockHost({
+    requests: {
+      'cli.getState': () => state,
+      'cli.saveSettings': (input) => {
+        const nextSettings: ProxySettings = {
+          ...state.settings,
+          ...input,
+          perCliProxy: input.perCliProxy
+            ? { ...state.settings.perCliProxy, ...input.perCliProxy }
+            : { ...state.settings.perCliProxy }
+        }
+        state = {
+          ...state,
+          settings: nextSettings,
+          items: state.items.map((item) => ({
+            ...item,
+            proxyOverride: nextSettings.perCliProxy[item.id] ?? 'inherit'
+          }))
+        }
+        return { settings: state.settings, state }
+      },
+      'cli.getCommandPreview': (input) => {
+        previewCount += 1
+        const override = state.settings.perCliProxy[input.cliId] ?? 'inherit'
+        const note =
+          override === 'direct'
+            ? 'Direct connection (proxy env variables cleared).'
+            : 'Uses proxy http://***@127.0.0.1:10808.'
+        return {
+          powershell: `# preview #${previewCount} (${override})`,
+          bash: `# preview #${previewCount} (${override})`,
+          proxyNote: note
+        }
+      },
+      'cli.testProxy': () => {
+        if (failNextProxyTest) {
+          throw hostError('invalid_params', 'Invalid proxy URL')
+        }
+        return FIXTURE_PROXY_DIAGNOSTICS
+      }
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+
+  // Header badge must redact credentials
+  assert.ok(view.find({ text: 'Custom proxy http://***@127.0.0.1:10808' }))
+  assert.equal(view.find({ text: /topsecret/ }), null)
+
+  // Open command preview on openclaw, then change openclaw proxy override -> drawer refreshes automatically
+  await view.press({ testId: 'commands-openclaw' })
+  assert.ok(view.find({ text: 'Uses proxy http://***@127.0.0.1:10808.' }))
+  await view.select({ testId: 'proxy-select-openclaw' }, 'direct')
+  assert.ok(view.find({ text: 'Direct connection (proxy env variables cleared).' }))
+  // Other CLIs' overrides preserved
+  assert.equal(state.settings.perCliProxy.codebuddy, 'direct')
+  assert.equal(state.settings.perCliProxy.grok, 'proxy')
+  assert.equal(state.settings.perCliProxy.openclaw, 'direct')
+
+  // Switch to Tab 3: system proxy description must also redact credentials
+  await view.select({ testId: 'main-tabs' }, 'proxy')
+  assert.equal(view.find({ text: /hunter2/ }), null)
+  assert.ok(view.find({ text: /http:\/\/\*\*\*@127\.0\.0\.1:10808/ }))
+
+  // Run proxy test -> table shown; then failing proxy test clears stale table
+  await view.press({ testId: 'test-proxy-btn' })
+  assert.ok(view.find({ testId: 'proxy-diagnostics-table' }))
+  failNextProxyTest = true
+  await view.press({ testId: 'test-proxy-btn' })
+  assert.equal(view.find({ testId: 'proxy-diagnostics-table' }), null)
+  assert.ok(view.find({ text: /Invalid proxy URL/ }))
+
+  // Successful test then saving settings clears stale diagnostics table
+  failNextProxyTest = false
+  await view.press({ testId: 'test-proxy-btn' })
+  assert.ok(view.find({ testId: 'proxy-diagnostics-table' }))
+  await view.select({ testId: 'proxy-mode-radio' }, 'direct')
+  await view.press({ testId: 'save-settings-btn' })
+  assert.equal(view.find({ testId: 'proxy-diagnostics-table' }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
