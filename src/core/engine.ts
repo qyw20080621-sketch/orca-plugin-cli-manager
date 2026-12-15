@@ -107,6 +107,10 @@ export class CliManagerEngine {
   private readonly activeByCli = new Map<string, string>()
   private readonly activeHandles = new Map<string, ActiveJobHandle>()
   private initialized = false
+  private initInFlight: Promise<void> | null = null
+  private hasScanned = false
+  private scanInFlight: Promise<CliManagerState> | null = null
+  private pendingScanShouldEmit = false
 
   constructor(deps: EngineDeps = {}) {
     this.storage = deps.storage ?? null
@@ -130,24 +134,38 @@ export class CliManagerEngine {
 
   async init(): Promise<void> {
     if (this.initialized) return
-    if (this.storage) {
-      try {
-        const raw = await this.storage.get(SETTINGS_STORAGE_KEY)
-        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-          this.settings = sanitizeStoredSettings(raw as Record<string, unknown>)
+    if (this.initInFlight) {
+      return await this.initInFlight
+    }
+    const promise = (async () => {
+      if (this.storage) {
+        try {
+          const raw = await this.storage.get(SETTINGS_STORAGE_KEY)
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            this.settings = sanitizeStoredSettings(raw as Record<string, unknown>)
+          }
+        } catch (err) {
+          this.events.onLog?.(
+            redactProxySecretsInText(`Failed to load stored settings: ${String(err)}`)
+          )
         }
-      } catch (err) {
-        this.events.onLog?.(
-          redactProxySecretsInText(`Failed to load stored settings: ${String(err)}`)
-        )
+      }
+      this.systemProxy = await this.detectSysProxyFn({
+        platform: this.adapterDeps.platform,
+        env: this.adapterDeps.env
+      })
+      this.cache = await this.downloader.listCache()
+      this.initialized = true
+    })()
+
+    this.initInFlight = promise
+    try {
+      await promise
+    } finally {
+      if (this.initInFlight === promise) {
+        this.initInFlight = null
       }
     }
-    this.systemProxy = await this.detectSysProxyFn({
-      platform: this.adapterDeps.platform,
-      env: this.adapterDeps.env
-    })
-    this.cache = await this.downloader.listCache()
-    this.initialized = true
   }
 
   async dispose(): Promise<void> {
@@ -159,39 +177,68 @@ export class CliManagerEngine {
 
   async getState(): Promise<CliManagerState> {
     await this.init()
+    if (!this.hasScanned) {
+      return await this.scanInstalledInternal(false)
+    }
     return this.buildState()
   }
 
   async scanInstalled(): Promise<CliManagerState> {
-    await this.init()
-    const [sysProxy, scanMap, cache] = await Promise.all([
-      this.detectSysProxyFn({
-        platform: this.adapterDeps.platform,
-        env: this.adapterDeps.env
-      }),
-      scanAllCatalog(CLI_CATALOG, this.adapterDeps),
-      this.downloader.listCache()
-    ])
-    this.systemProxy = sysProxy
-    this.cache = cache
+    return this.scanInstalledInternal(true)
+  }
 
-    for (const entry of CLI_CATALOG) {
-      const scan: ScanOutcome = scanMap.get(entry.id) ?? {
-        installed: false,
-        installedVersion: null,
-        installedPath: null
+  private async scanInstalledInternal(emitEvent: boolean): Promise<CliManagerState> {
+    await this.init()
+    if (this.scanInFlight) {
+      if (emitEvent) {
+        this.pendingScanShouldEmit = true
       }
-      const prev = this.runtimeByCli.get(entry.id)!
-      this.runtimeByCli.set(entry.id, {
-        ...prev,
-        installed: scan.installed,
-        installedVersion: scan.installedVersion,
-        installedPath: scan.installedPath
-      })
+      return await this.scanInFlight
     }
 
-    this.events.onStateChanged?.('scan')
-    return this.buildState()
+    const promise = (async (): Promise<CliManagerState> => {
+      const [sysProxy, scanMap, cache] = await Promise.all([
+        this.detectSysProxyFn({
+          platform: this.adapterDeps.platform,
+          env: this.adapterDeps.env
+        }),
+        scanAllCatalog(CLI_CATALOG, this.adapterDeps),
+        this.downloader.listCache()
+      ])
+      this.systemProxy = sysProxy
+      this.cache = cache
+
+      for (const entry of CLI_CATALOG) {
+        const scan: ScanOutcome = scanMap.get(entry.id) ?? {
+          installed: false,
+          installedVersion: null,
+          installedPath: null
+        }
+        const prev = this.runtimeByCli.get(entry.id)!
+        this.runtimeByCli.set(entry.id, {
+          ...prev,
+          installed: scan.installed,
+          installedVersion: scan.installedVersion,
+          installedPath: scan.installedPath
+        })
+      }
+
+      this.hasScanned = true
+      if (emitEvent || this.pendingScanShouldEmit) {
+        this.events.onStateChanged?.('scan')
+      }
+      return this.buildState()
+    })()
+
+    this.scanInFlight = promise
+    try {
+      return await promise
+    } finally {
+      if (this.scanInFlight === promise) {
+        this.scanInFlight = null
+      }
+      this.pendingScanShouldEmit = false
+    }
   }
 
   async checkUpdates(input?: { cliIds?: string[] }): Promise<{
@@ -228,6 +275,10 @@ export class CliManagerEngine {
       targets = resolved
     } else {
       targets = CLI_CATALOG.filter((e) => !e.readOnly)
+    }
+
+    if (!this.hasScanned) {
+      await this.scanInstalledInternal(false)
     }
 
     this.systemProxy = await this.detectSysProxyFn({

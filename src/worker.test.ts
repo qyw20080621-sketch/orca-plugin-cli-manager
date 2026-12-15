@@ -35,6 +35,7 @@ test('worker RPC handlers validate inputs, persist settings, emit events, and re
   tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-cli-worker-'))
   const cacheDir = path.join(tempDir, 'cache')
 
+  let npmListCalls = 0
   setWorkerEngineDepsForTest(() => ({
     downloader: new ResumableDownloader({ cacheDir }),
     detectSystemProxy: async () => ({
@@ -49,6 +50,7 @@ test('worker RPC handlers validate inputs, persist settings, emit events, and re
       env: {},
       execFile: async (file, args) => {
         if (file === 'npm.cmd' && args[0] === 'list') {
+          npmListCalls += 1
           return {
             exitCode: 0,
             stdout: JSON.stringify({ dependencies: { '@openai/codex': { version: '0.177.0' } } }),
@@ -79,9 +81,20 @@ test('worker RPC handlers validate inputs, persist settings, emit events, and re
   assertStrictJson(state, 'cli.getState')
   assert.equal(state.items.length, 24)
   assert.equal(state.systemProxy.proxyUrl, 'http://127.0.0.1:10808')
+  const coldCodex = state.items.find((i) => i.id === 'codex')
+  assert.equal(coldCodex?.installed, true)
+  assert.equal(coldCodex?.installedVersion, '0.177.0')
+  assert.equal(npmListCalls, 1)
+  assert.equal(worker.posts.some((p) => p.event === 'cli.state.changed'), false)
+
+  // Second cli.getState reuses cached scan without re-running scanAllCatalog
+  const cachedState = await worker.request('cli.getState')
+  assert.equal(cachedState.items.find((i) => i.id === 'codex')?.installed, true)
+  assert.equal(npmListCalls, 1)
 
   const scanned = await worker.request('cli.scanInstalled')
   assertStrictJson(scanned, 'cli.scanInstalled')
+  assert.equal(npmListCalls, 2)
   const codex = scanned.items.find((i) => i.id === 'codex')
   assert.equal(codex?.installed, true)
   assert.equal(codex?.installedVersion, '0.177.0')
@@ -138,5 +151,58 @@ test('worker RPC handlers validate inputs, persist settings, emit events, and re
 
   assert.ok(worker.posts.some((p) => p.event === 'cli.state.changed'))
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker cli.checkUpdates auto-scans on cold start so installed updates are counted', async () => {
+  tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-cli-worker-cold-check-'))
+  const cacheDir = path.join(tempDir, 'cache')
+
+  setWorkerEngineDepsForTest(() => ({
+    downloader: new ResumableDownloader({ cacheDir }),
+    detectSystemProxy: async () => ({
+      enabled: false,
+      proxyUrl: null,
+      source: 'none'
+    }),
+    adapterDeps: {
+      platform: 'win32',
+      arch: 'x64',
+      homeDir: tempDir!,
+      env: {},
+      execFile: async (file, args) => {
+        if (file === 'npm.cmd' && args[0] === 'list') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ dependencies: { '@openai/codex': { version: '0.177.0' } } }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 1, stdout: '', stderr: '' }
+      },
+      fetch: async (url) => {
+        const data = url.includes('codex')
+          ? { version: '0.178.0' }
+          : { version: '1.0.0', info: { version: '1.0.0' }, tag_name: 'v1.0.0', assets: [] }
+        const text = JSON.stringify(data)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => data,
+          text: async () => text
+        }
+      }
+    }
+  }))
+
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  const checked = await worker.request('cli.checkUpdates', { cliIds: ['codex'] })
+  assertStrictJson(checked, 'cli.checkUpdates')
+  assert.equal(checked.checkedCount, 1)
+  assert.equal(checked.updatesFound, 1)
+  const codex = checked.state.items.find((i) => i.id === 'codex')
+  assert.equal(codex?.installed, true)
+  assert.equal(codex?.status, 'update-available')
   await worker.deactivate()
 })

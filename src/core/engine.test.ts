@@ -705,4 +705,86 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
       )
     })
   })
+
+  test('cold-start getState() and checkUpdates() auto-scan once and deduplicate in-flight/cached scans', async () => {
+    await withTempHome(async (homeDir) => {
+      let npmListCalls = 0
+      const stateChangedReasons: string[] = []
+      const dl = new ResumableDownloader({ cacheDir: path.join(homeDir, 'cache') })
+
+      const makeEngine = () =>
+        new CliManagerEngine({
+          downloader: dl,
+          detectSystemProxy: async () => ({
+            enabled: false,
+            proxyUrl: null,
+            source: 'none'
+          }),
+          events: {
+            onStateChanged: (reason) => {
+              stateChangedReasons.push(reason)
+            }
+          },
+          adapterDeps: {
+            platform: 'win32',
+            arch: 'x64',
+            homeDir,
+            env: {},
+            execFile: async (file, args): Promise<ExecResult> => {
+              if (file === 'npm.cmd' && args[0] === 'list') {
+                npmListCalls += 1
+                await new Promise((r) => setTimeout(r, 25))
+                return {
+                  exitCode: 0,
+                  stdout: JSON.stringify({
+                    dependencies: {
+                      '@openai/codex': { version: '0.177.0' }
+                    }
+                  }),
+                  stderr: ''
+                }
+              }
+              return { exitCode: 1, stdout: '', stderr: '' }
+            },
+            fetch: async (url) => {
+              if (url.includes('@openai%2Fcodex/latest')) {
+                return makeJsonResponse({ version: '0.178.0' }, 200)
+              }
+              return makeJsonResponse({}, 404)
+            }
+          }
+        })
+
+      // 1) Concurrent cold-start getState() calls deduplicate into a single scan without emitting 'scan'
+      const engine1 = makeEngine()
+      const [s1, s2] = await Promise.all([engine1.getState(), engine1.getState()])
+      assert.equal(npmListCalls, 1)
+      assert.deepEqual(stateChangedReasons, [])
+      assert.equal(s1.items.find((i) => i.id === 'codex')?.installed, true)
+      assert.equal(s1.items.find((i) => i.id === 'codex')?.installedVersion, '0.177.0')
+      assert.equal(s2.items.find((i) => i.id === 'codex')?.installed, true)
+
+      // Subsequent getState() reuses cached scan without re-running scanAllCatalog
+      const s3 = await engine1.getState()
+      assert.equal(npmListCalls, 1)
+      assert.equal(s3.items.find((i) => i.id === 'codex')?.installed, true)
+
+      // Explicit scanInstalled() forces a fresh scan and emits 'scan'
+      await engine1.scanInstalled()
+      assert.equal(npmListCalls, 2)
+      assert.deepEqual(stateChangedReasons, ['scan'])
+
+      // 2) Cold-start checkUpdates() runs initial scan before comparing versions
+      npmListCalls = 0
+      stateChangedReasons.length = 0
+      const engine2 = makeEngine()
+      const checked = await engine2.checkUpdates({ cliIds: ['codex'] })
+      assert.equal(npmListCalls, 1)
+      assert.equal(checked.checkedCount, 1)
+      assert.equal(checked.updatesFound, 1)
+      assert.equal(checked.state.items.find((i) => i.id === 'codex')?.installed, true)
+      assert.equal(checked.state.items.find((i) => i.id === 'codex')?.status, 'update-available')
+      assert.deepEqual(stateChangedReasons, ['check'])
+    })
+  })
 })
