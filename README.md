@@ -1,14 +1,41 @@
-# CLI Manager
+# CLI Manager (`cli-manager`)
 
-A right-sidebar panel (`src/panel.tsx`) and the plugin's own worker (`src/worker.ts`). The panel asks with `plugin.request`, the worker answers with `orca.panels.handle`, keeps the total in `orca.storage` and tells every open panel with `orca.panels.post`; `src/protocol.ts` types both sides. Orca transpiles both files when they load, so there is no build step: save and the panel or worker reloads (a worker reload drops its in-memory state, so keep what must last in storage). `orca plugin test .` runs `src/panel.test.tsx` and `src/worker.test.ts` in Node with `orca/testing`, and `orca plugin check .` renders the panel with the worker in each `src/panel.check.ts` scenario; `npx tsc -p .` type-checks against the typings `orca plugin types .` writes to `.orca/types/`. With the folder loaded, `orca plugin dev request . counter.add --data '{"by":1}'` calls the worker as the panel does.
+An Orca plugin for installing, updating, resuming, and managing 24 AI coding CLIs across **Native**, **npm**, **uv**, and **App-managed (read-only)** categories with full proxy awareness and HTTP Range resumable downloads.
 
-## Develop
+## Features
+
+- **Bilingual UI (`中 / EN`)**: Automatically detects `zh` from Orca's locale and includes a one-click `中/EN` header toggle.
+- **Installed & Updates (`已装与更新`)**:
+  - Scans local installations (`cli.scanInstalled`) and checks upstream releases/registries in parallel (`cli.checkUpdates`).
+  - Groups CLIs into **Updates available**, **Installed / Up to date**, and **App-managed · Read-only** (`Antigravity`, `DeepSeek Harness`, `Cursor`, `Orca Built-in OpenCode`).
+  - Search and category filter chips (`All` / `Native` / `npm` / `uv` / `App-managed`).
+  - **In-place card drawers** for every action:
+    - **Resume / Update / Reinstall / Cancel** with live byte progress, speed, attempt count, proxy badge, error callouts, and collapsible execution logs (`cli.job.progress`).
+    - **Commands** preview (`cli.getCommandPreview`) rendering redacted PowerShell and Bash commands with `<CodeView>`.
+    - **Uninstall** with inline confirmation (disabled/hidden for app-managed read-only entries).
+    - **Per-CLI proxy override** (`inherit` / `proxy` / `direct`) persisted immediately via `cli.saveSettings`.
+- **Catalog (`安装新 CLI`)**:
+  - Lists installable CLIs with search, category chips, China-mirror hints, and a toggle to view all 24 catalog entries.
+  - In-place **Install** drawer supporting optional pinned version, release channel selection (e.g. Grok `stable` / `alpha`), command preview, and live progress/cancel/resume.
+- **Proxy & Cache (`代理与缓存`)**:
+  - Supports **System Proxy** (Windows Registry / environment detection), **Custom Proxy** (`http`, `https`, `socks5`, `socks5h`), and **Direct** mode, plus `noProxy`, retry count, and timeout settings.
+  - Configurable **npm** (`official`, `npmmirror`, `custom`) and **PyPI** (`official`, `tsinghua`, `custom`) mirrors.
+  - **Proxy Diagnostics** (`cli.testProxy`) probing GitHub, npm, PyPI, and x.ai direct vs proxy latency in a structured table.
+  - **Resumable Cache Management** (`cli.listCache`, `cli.clearCache`) for `.part` partial downloads (with one-click Resume), verified archives, and `.old` backups.
+
+## Architecture
+
+- `src/protocol.ts`: Typed panel ↔ worker RPC requests (`PluginRequests`) and events (`PluginPanelEvents`).
+- `src/worker.ts` & `src/core/**`: Trusted Node worker running `CliManagerEngine`, catalog adapters, proxy resolution/redaction, and `curl`-based HTTP Range `ResumableDownloader`.
+- `src/panel.tsx` & `src/ui/**`: Orca Components UI (`"ui": "components"`), state atoms, bilingual strings, and in-place card drawers.
+- `src/fixtures.ts` & `src/panel.check.ts`: Mock state fixtures and check scenarios (`updates`, `catalog`, `proxy`, `empty`).
+
+## Development & Verification
 
 ```sh
+npx tsc -p .
+orca plugin test .
 orca plugin validate .
-orca plugin dev watch .    # loads this folder into Orca and prints its logs and reloads; Ctrl-C unloads it
+orca plugin check .
+orca plugin dev watch .
 ```
-
-Orca names the publisher after where the plugin is installed from: the GitHub or GitLab owner of
-its repository, or `local` for a folder. See
-https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md.

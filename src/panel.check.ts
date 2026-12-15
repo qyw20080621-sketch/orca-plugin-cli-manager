@@ -1,20 +1,52 @@
 import { defineCheck } from 'orca/testing'
+import {
+  createEmptyFixtureState,
+  createRichFixtureState,
+  FIXTURE_PROXY_DIAGNOSTICS
+} from './fixtures.ts'
+
+const richState = createRichFixtureState()
+const emptyState = createEmptyFixtureState()
 
 export default defineCheck({
-  fresh: {},
-  configured: {
-    storage: {
-      cli_manager_settings_v1: {
-        mode: 'custom',
-        customProxyUrl: 'http://127.0.0.1:10808',
-        noProxy: 'localhost,127.0.0.1,::1',
-        npmMirror: 'npmmirror',
-        customNpmRegistry: '',
-        pypiMirror: 'tsinghua',
-        customPypiIndexUrl: '',
-        perCliProxy: {},
-        maxRetries: 4,
-        timeoutSec: 300
+  updates: {
+    requests: {
+      'cli.getState': () => richState
+    },
+    persisted: {
+      plugin: {
+        cli_manager_active_tab: 'updates'
+      }
+    }
+  },
+  catalog: {
+    requests: {
+      'cli.getState': () => richState
+    },
+    persisted: {
+      plugin: {
+        cli_manager_active_tab: 'catalog'
+      }
+    }
+  },
+  proxy: {
+    requests: {
+      'cli.getState': () => richState,
+      'cli.testProxy': () => FIXTURE_PROXY_DIAGNOSTICS
+    },
+    persisted: {
+      plugin: {
+        cli_manager_active_tab: 'proxy'
+      }
+    }
+  },
+  empty: {
+    requests: {
+      'cli.getState': () => emptyState
+    },
+    persisted: {
+      plugin: {
+        cli_manager_active_tab: 'updates'
       }
     }
   }
