@@ -1,6 +1,7 @@
 import { assert, hostError, mockHost, mount, test } from 'orca/testing'
 import {
   createEmptyFixtureState,
+  createFixtureLaunchHandlers,
   createRichFixtureState,
   FIXTURE_PROXY_DIAGNOSTICS
 } from './fixtures.ts'
@@ -32,7 +33,7 @@ test('bilingual header auto-detects zh locale, toggles 中/EN, scans, and checks
         return {
           state: updatedState,
           checkedCount: 20,
-          updatesFound: 4,
+          updatesFound: 6,
           warnings: ['goose: rate limited']
         }
       }
@@ -41,13 +42,13 @@ test('bilingual header auto-detects zh locale, toggles 中/EN, scans, and checks
 
   const view = await mount(panel, { host, locale: 'zh-CN' })
   assert.ok(view.find({ text: 'CLI Manager' }))
-  assert.ok(view.find({ text: '已装 8/25' }))
-  assert.ok(view.find({ text: '3 个可更新' }))
+  assert.ok(view.find({ text: '已装 10/25' }))
+  assert.ok(view.find({ text: '5 个可更新' }))
   assert.ok(view.find({ text: '系统代理 http://127.0.0.1:10808' }))
 
   await view.press({ testId: 'locale-toggle' })
-  assert.ok(view.find({ text: '8/25 installed' }))
-  assert.ok(view.find({ text: '3 updates' }))
+  assert.ok(view.find({ text: '10/25 installed' }))
+  assert.ok(view.find({ text: '5 updates' }))
   assert.ok(view.find({ text: 'System proxy http://127.0.0.1:10808' }))
 
   await view.press({ testId: 'scan-btn' })
@@ -55,7 +56,7 @@ test('bilingual header auto-detects zh locale, toggles 中/EN, scans, and checks
 
   await view.press({ testId: 'check-updates-btn' })
   assert.equal(checkCalls, 1)
-  assert.ok(view.find({ text: '4 updates' }))
+  assert.ok(view.find({ text: '6 updates' }))
   assert.ok(view.find({ text: /Checked 20 CLIs/ }))
   assert.ok(view.find({ text: /goose: rate limited/ }))
 
@@ -158,13 +159,17 @@ test('Tab 1 groups installed CLIs, filters by search/category, and runs in-place
   const view = await mount(panel, { host, locale: 'en-US' })
 
   // Verify 3 groups and readOnly item hidden uninstall
-  assert.ok(view.find({ text: 'Updates available (3)' }))
+  assert.ok(view.find({ text: 'Updates available (5)' }))
   assert.ok(view.find({ text: 'Installed / Up to date (2)' }))
   assert.ok(view.find({ text: 'App-managed · Read-only (3)' }))
   assert.ok(view.find({ type: 'Card', label: 'OpenClaw CLI' }))
   assert.ok(view.find({ type: 'Card', label: 'Grok Build CLI' }))
+  assert.ok(view.find({ type: 'Card', label: 'Cursor' }))
+  assert.ok(view.find({ type: 'Card', label: 'Codex Desktop (MSIX)' }))
   assert.ok(view.find({ type: 'Card', label: 'Antigravity' }))
   assert.equal(view.find({ testId: 'uninstall-antigravity' }), null)
+  assert.equal(view.find({ testId: 'uninstall-cursor' }), null)
+  assert.equal(view.find({ testId: 'uninstall-codex-desktop' }), null)
 
   // Open in-place command preview on openclaw
   await view.press({ testId: 'commands-openclaw' })
@@ -567,6 +572,252 @@ test('redacts proxy credentials in UI, refreshes open command preview on proxy o
   await view.select({ testId: 'proxy-mode-radio' }, 'direct')
   await view.press({ testId: 'save-settings-btn' })
   assert.equal(view.find({ testId: 'proxy-diagnostics-table' }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('desktop updates promote into Updates available and support Download Installer, Run Installer, Open Release, Launch App, and updateCheckNote', async () => {
+  let state = createRichFixtureState()
+  const startedActions: unknown[] = []
+  const launchInstallerCalls: unknown[] = []
+  const launchAppCalls: unknown[] = []
+  const installerPath = 'C:\\Users\\Admin\\.orca\\cli-manager\\cache\\cursor-3.35.4-installer.exe'
+
+  const baseLaunchHandlers = createFixtureLaunchHandlers(() => state)
+
+  const host = mockHost({
+    requests: {
+      'cli.getState': () => state,
+      'cli.startAction': (input) => {
+        startedActions.push(input)
+        const job: CliJobState = {
+          jobId: `job_${input.cliId}_${input.action}`,
+          cliId: input.cliId,
+          action: input.action,
+          status: 'downloading',
+          phase: `Downloading ${input.cliId} installer`,
+          downloadedBytes: 50_000_000,
+          totalBytes: 120_000_000,
+          percent: 42,
+          speedBytesPerSec: 5_000_000,
+          attempt: 1,
+          maxAttempts: 5,
+          proxyUsed: 'http://127.0.0.1:10808',
+          resumable: true,
+          logs: ['[download-installer] started'],
+          error: null,
+          startedAt: 1000,
+          updatedAt: 2000,
+          finishedAt: null
+        }
+        state = {
+          ...state,
+          jobs: [job, ...state.jobs],
+          items: state.items.map((item) =>
+            item.id === input.cliId ? { ...item, activeJobId: job.jobId } : item
+          )
+        }
+        return { job, state }
+      },
+      'cli.launchInstaller': (input) => {
+        launchInstallerCalls.push(input)
+        return baseLaunchHandlers['cli.launchInstaller'](input)
+      },
+      'cli.launchDesktopApp': (input) => {
+        launchAppCalls.push(input)
+        return baseLaunchHandlers['cli.launchDesktopApp'](input)
+      }
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+
+  // Desktop updates appear in Updates available without Uninstall/Update/Install/Reinstall buttons
+  assert.ok(view.find({ text: 'Updates available (5)' }))
+  assert.ok(view.find({ text: /Installed: 3\.27\.22 → 3\.35\.4/ }))
+  assert.ok(view.find({ text: /Installed: 0\.178\.0-alpha\.5 → 0\.178\.0/ }))
+  assert.equal(view.find({ testId: 'uninstall-cursor' }), null)
+  assert.equal(view.find({ testId: 'update-cursor' }), null)
+  assert.equal(view.find({ testId: 'reinstall-cursor' }), null)
+  assert.equal(view.find({ testId: 'install-toggle-cursor' }), null)
+
+  // Antigravity renders updateCheckNote and omits proxy override selector (in-app-only)
+  assert.ok(view.find({ text: 'Managed by in-app updater (no public unauthenticated feed).' }))
+  assert.equal(view.find({ testId: 'proxy-select-antigravity' }), null)
+  // Network-feed desktop items keep per-CLI proxy selector
+  assert.ok(view.find({ testId: 'proxy-select-cursor' }))
+  assert.ok(view.find({ testId: 'proxy-select-codex-desktop' }))
+
+  // Click Download Installer on Cursor
+  await view.press({ testId: 'download-installer-cursor' })
+  assert.deepEqual(startedActions[0], { cliId: 'cursor', action: 'download-installer' })
+  assert.ok(view.find({ testId: 'job-box-cursor' }))
+  assert.ok(view.find({ testId: 'cancel-job-cursor' }))
+
+  // Simulate installer download completion -> Run Installer & Re-download Installer appear
+  const completedJob: CliJobState = {
+    jobId: 'job_cursor_download-installer',
+    cliId: 'cursor',
+    action: 'download-installer',
+    status: 'completed',
+    phase: 'Installer verified and cached',
+    downloadedBytes: 120_000_000,
+    totalBytes: 120_000_000,
+    percent: 100,
+    speedBytesPerSec: null,
+    attempt: 1,
+    maxAttempts: 5,
+    proxyUsed: 'http://127.0.0.1:10808',
+    resumable: true,
+    logs: ['[verify] SHA-256 matched'],
+    error: null,
+    startedAt: 1000,
+    updatedAt: 3000,
+    finishedAt: 3000
+  }
+  state = {
+    ...state,
+    jobs: state.jobs.map((j) => (j.jobId === completedJob.jobId ? completedJob : j)),
+    items: state.items.map((item) =>
+      item.id === 'cursor'
+        ? { ...item, activeJobId: null, downloadedInstallerPath: installerPath }
+        : item
+    )
+  }
+  await view.post('cli.job.progress', { job: completedJob })
+  await view.post('cli.state.changed', { reason: 'job' })
+
+  assert.ok(view.find({ testId: 'launch-installer-cursor' }))
+  assert.ok(view.find({ testId: 'redownload-installer-cursor' }))
+
+  // Click Run Installer -> calls cli.launchInstaller and displays inline feedback
+  await view.press({ testId: 'launch-installer-cursor' })
+  assert.deepEqual(launchInstallerCalls, [{ cliId: 'cursor' }])
+  assert.ok(view.find({ text: `Launched installer: ${installerPath}` }))
+
+  // Click Open Release on Codex Desktop -> calls shell.openExternal
+  await view.press({ testId: 'open-release-codex-desktop' })
+  assert.deepEqual(host.callsOf('shell.openExternal'), [
+    { url: 'https://github.com/openai/codex/releases/tag/rust-v0.178.0' }
+  ])
+
+  // Click Launch App on Antigravity -> calls cli.launchDesktopApp and displays inline feedback
+  await view.press({ testId: 'launch-app-antigravity' })
+  assert.deepEqual(launchAppCalls, [{ cliId: 'antigravity' }])
+  assert.ok(
+    view.find({
+      text: 'Launched app: C:\\Users\\Admin\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe'
+    })
+  )
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('desktop partial installer resumes and Cache tab offers Run Installer shortcut for verified desktop installers', async () => {
+  const installerPath = 'C:\\Users\\Admin\\.orca\\cli-manager\\cache\\cursor-3.35.4-installer.exe'
+  const base = createRichFixtureState()
+  const state: CliManagerState = {
+    ...base,
+    items: base.items.map((item) => {
+      if (item.id === 'cursor') {
+        return { ...item, downloadedInstallerPath: installerPath }
+      }
+      if (item.id === 'dsh') {
+        return {
+          ...item,
+          latestVersion: '0.4.0',
+          status: 'update-available',
+          updateDownloadUrl: 'https://example.com/dsh-0.4.0-installer.exe',
+          canDownloadInstaller: true,
+          hasPartialDownload: true,
+          partialBytes: 4_194_304,
+          totalBytes: 20_971_520
+        }
+      }
+      return item
+    }),
+    cache: [
+      ...base.cache,
+      {
+        id: 'dsh-0.4.0-installer.exe.part',
+        cliId: 'dsh',
+        fileName: 'dsh-0.4.0-installer.exe.part',
+        path: 'C:\\Users\\Admin\\.orca\\cli-manager\\cache\\dsh-0.4.0-installer.exe.part',
+        bytes: 4_194_304,
+        totalBytes: 20_971_520,
+        kind: 'partial',
+        modifiedAt: 1765770500000
+      },
+      {
+        id: 'cursor-3.35.4-installer.exe',
+        cliId: 'cursor',
+        fileName: 'cursor-3.35.4-installer.exe',
+        path: installerPath,
+        bytes: 120_000_000,
+        totalBytes: 120_000_000,
+        kind: 'verified',
+        modifiedAt: 1765770600000
+      }
+    ]
+  }
+
+  const startedActions: unknown[] = []
+  const launchInstallerCalls: unknown[] = []
+
+  const host = mockHost({
+    requests: {
+      'cli.getState': () => state,
+      'cli.startAction': (input) => {
+        startedActions.push(input)
+        const job: CliJobState = {
+          jobId: `job_${input.cliId}_resume`,
+          cliId: input.cliId,
+          action: input.action,
+          status: 'downloading',
+          phase: 'Resuming installer',
+          downloadedBytes: 6_000_000,
+          totalBytes: 20_971_520,
+          percent: 29,
+          speedBytesPerSec: 1_500_000,
+          attempt: 1,
+          maxAttempts: 5,
+          proxyUsed: null,
+          resumable: true,
+          logs: [],
+          error: null,
+          startedAt: 1000,
+          updatedAt: 2000,
+          finishedAt: null
+        }
+        return { job, state: { ...state, jobs: [job] } }
+      },
+      'cli.launchInstaller': (input) => {
+        launchInstallerCalls.push(input)
+        return { launched: true, installerPath }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+
+  // Tab 1 shows Resume Installer for DSH partial download
+  await view.press({ testId: 'resume-installer-dsh' })
+  assert.deepEqual(startedActions[0], { cliId: 'dsh', action: 'resume' })
+
+  // Switch to Proxy & Cache tab: Resume partial DSH installer and Run verified Cursor installer
+  await view.select({ testId: 'main-tabs' }, 'proxy')
+  await view.press({ testId: 'cache-resume-dsh-0.4.0-installer.exe.part' })
+  assert.deepEqual(startedActions[1], { cliId: 'dsh', action: 'resume' })
+
+  await view.press({ testId: 'cache-launch-cursor-3.35.4-installer.exe' })
+  assert.deepEqual(launchInstallerCalls, [{ cliId: 'cursor' }])
+  assert.ok(view.find({ text: `Launched installer: ${installerPath}` }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

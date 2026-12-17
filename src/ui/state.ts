@@ -1,4 +1,4 @@
-import { atom, env, plugin, read, set, update, type PanelContext } from 'orca'
+import { atom, env, plugin, read, set, shell, update, type PanelContext } from 'orca'
 import type {
   CliActionKind,
   CliCategory,
@@ -90,6 +90,7 @@ export const installOptionsByCli = atom<Record<string, InstallOptionsDraft>>({})
 export const confirmUninstallCliIds = atom<Record<string, boolean>>({})
 export const cardActionBusyByCli = atom<Record<string, boolean>>({})
 export const cardActionErrorByCli = atom<Record<string, string>>({})
+export const cardActionFeedbackByCli = atom<Record<string, string>>({})
 
 // Tab 3 settings, diagnostics, and cache
 export const settingsDraft = atom<SettingsFormDraft | null>(null)
@@ -279,12 +280,23 @@ async function refreshOpenCommandPreview(cliId: string): Promise<void> {
   await toggleCommandPreview({ ...lastParams, forceOpen: true })
 }
 
-export async function updatePerCliProxy(cliId: string, override: CliProxyOverride): Promise<void> {
+function clearCardFeedbackAndError(cliId: string): void {
   update(cardActionErrorByCli, (prev) => {
+    if (!(cliId in prev)) return prev
     const copy = { ...prev }
     delete copy[cliId]
     return copy
   })
+  update(cardActionFeedbackByCli, (prev) => {
+    if (!(cliId in prev)) return prev
+    const copy = { ...prev }
+    delete copy[cliId]
+    return copy
+  })
+}
+
+export async function updatePerCliProxy(cliId: string, override: CliProxyOverride): Promise<void> {
+  clearCardFeedbackAndError(cliId)
   try {
     const res = await plugin.request('cli.saveSettings', {
       perCliProxy: { [cliId]: override }
@@ -306,11 +318,7 @@ export async function startCliAction(params: {
 }): Promise<void> {
   const { cliId, action } = params
   update(cardActionBusyByCli, (prev) => ({ ...prev, [cliId]: true }))
-  update(cardActionErrorByCli, (prev) => {
-    const copy = { ...prev }
-    delete copy[cliId]
-    return copy
-  })
+  clearCardFeedbackAndError(cliId)
   try {
     const payload: {
       cliId: string
@@ -341,11 +349,7 @@ export async function startCliAction(params: {
 
 export async function cancelCliJob(cliId: string, jobId: string): Promise<void> {
   update(cardActionBusyByCli, (prev) => ({ ...prev, [cliId]: true }))
-  update(cardActionErrorByCli, (prev) => {
-    const copy = { ...prev }
-    delete copy[cliId]
-    return copy
-  })
+  clearCardFeedbackAndError(cliId)
   try {
     const res = await plugin.request('cli.cancelJob', { jobId })
     if (res.job) {
@@ -356,6 +360,64 @@ export async function cancelCliJob(cliId: string, jobId: string): Promise<void> 
     update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: msg }))
   } finally {
     update(cardActionBusyByCli, (prev) => ({ ...prev, [cliId]: false }))
+  }
+}
+
+async function runCardLaunch(
+  cliId: string,
+  invoke: () => Promise<{ launched: boolean; feedback: string }>
+): Promise<boolean> {
+  update(cardActionBusyByCli, (prev) => ({ ...prev, [cliId]: true }))
+  clearCardFeedbackAndError(cliId)
+  try {
+    const res = await invoke()
+    if (res.launched) {
+      update(cardActionFeedbackByCli, (prev) => ({ ...prev, [cliId]: res.feedback }))
+    }
+    return res.launched
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: msg }))
+    return false
+  } finally {
+    update(cardActionBusyByCli, (prev) => ({ ...prev, [cliId]: false }))
+  }
+}
+
+export async function launchInstaller(cliId: string): Promise<boolean> {
+  return runCardLaunch(cliId, async () => {
+    const res = await plugin.request('cli.launchInstaller', { cliId })
+    const t = getStrings(getEffectiveLocale())
+    return {
+      launched: res.launched,
+      feedback: t.launchedInstallerFeedback(res.installerPath)
+    }
+  })
+}
+
+export async function launchDesktopApp(cliId: string): Promise<boolean> {
+  return runCardLaunch(cliId, async () => {
+    const res = await plugin.request('cli.launchDesktopApp', { cliId })
+    const t = getStrings(getEffectiveLocale())
+    return {
+      launched: res.launched,
+      feedback: t.launchedAppFeedback(res.appPath)
+    }
+  })
+}
+
+export async function openExternalUrl(cliId: string, url: string): Promise<void> {
+  try {
+    // Call shell.openExternal before any state update or await so the user gesture remains active.
+    const res = await shell.openExternal(url)
+    clearCardFeedbackAndError(cliId)
+    if (!res.opened && res.reason && res.reason !== 'cancelled') {
+      const t = getStrings(getEffectiveLocale())
+      update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: t.openExternalUnavailable }))
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: msg }))
   }
 }
 
@@ -597,6 +659,27 @@ export async function resumeCacheEntry(cliId: string): Promise<void> {
     } else {
       const t = getStrings(getEffectiveLocale())
       set(cacheFeedback, { tone: 'success', message: t.resumedFromCacheFeedback(cliId) })
+    }
+  } finally {
+    set(cacheBusy, false)
+  }
+}
+
+export async function launchInstallerFromCache(cliId: string): Promise<void> {
+  set(cacheBusy, true)
+  set(cacheFeedback, null)
+  try {
+    const ok = await launchInstaller(cliId)
+    if (ok) {
+      const msg = read(cardActionFeedbackByCli)[cliId]
+      if (msg) {
+        set(cacheFeedback, { tone: 'success', message: msg })
+      }
+    } else {
+      const err = read(cardActionErrorByCli)[cliId]
+      if (err) {
+        set(cacheFeedback, { tone: 'danger', message: err })
+      }
     }
   } finally {
     set(cacheBusy, false)

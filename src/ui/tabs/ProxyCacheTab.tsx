@@ -42,6 +42,7 @@ import {
   cacheFeedback,
   clearAllCache,
   confirmClearAllCache,
+  launchInstallerFromCache,
   proxyTestError,
   proxyTesting,
   proxyTestOutput,
@@ -350,59 +351,82 @@ export function ProxyCacheTab({ state, locale }: ProxyCacheTabProps) {
             />
           ) : (
             <Stack gap="xs">
-              {state.cache.map((entry) => (
-                <Box
-                  key={`cache-entry-${entry.id}`}
-                  border
-                  padding="sm"
-                  radius="md"
-                  background="muted"
-                  gap="xs"
-                >
-                  <Row justify="between" align="center" gap="xs" wrap>
-                    <Row gap="xs" align="center" wrap>
-                      <Badge tone={cacheTone(entry.kind)}>
-                        {cacheKindLabel(entry.kind, locale)}
-                      </Badge>
-                      <Text size="sm" weight="medium">
-                        {entry.fileName}
+              {state.cache.map((entry) => {
+                const matchingItem = state.items.find((i) => i.id === entry.cliId) ?? null
+                const canRunCachedInstaller =
+                  entry.kind === 'verified' &&
+                  matchingItem !== null &&
+                  matchingItem.category === 'desktop' &&
+                  matchingItem.downloadedInstallerPath === entry.path &&
+                  (entry.fileName.toLowerCase().endsWith('.exe') ||
+                    entry.fileName.toLowerCase().endsWith('.msi'))
+                return (
+                  <Box
+                    key={`cache-entry-${entry.id}`}
+                    border
+                    padding="sm"
+                    radius="md"
+                    background="muted"
+                    gap="xs"
+                  >
+                    <Row justify="between" align="center" gap="xs" wrap>
+                      <Row gap="xs" align="center" wrap>
+                        <Badge tone={cacheTone(entry.kind)}>
+                          {cacheKindLabel(entry.kind, locale)}
+                        </Badge>
+                        <Text size="sm" weight="medium">
+                          {entry.fileName}
+                        </Text>
+                      </Row>
+                      <Text size="xs" muted>
+                        {`${entry.cliId} · ${formatBytes(entry.bytes)}${
+                          entry.totalBytes ? ` / ${formatBytes(entry.totalBytes)}` : ''
+                        }`}
                       </Text>
                     </Row>
-                    <Text size="xs" muted>
-                      {`${entry.cliId} · ${formatBytes(entry.bytes)}${
-                        entry.totalBytes ? ` / ${formatBytes(entry.totalBytes)}` : ''
-                      }`}
-                    </Text>
-                  </Row>
 
-                  <Row gap="xs" wrap>
-                    {entry.kind === 'partial' ? (
+                    <Row gap="xs" wrap>
+                      {entry.kind === 'partial' ? (
+                        <Button
+                          key={`cache-resume-${entry.id}`}
+                          size="xs"
+                          variant="solid"
+                          tone="accent"
+                          icon="play"
+                          disabled={isCacheBusy}
+                          onPress={() => void resumeCacheEntry(entry.cliId)}
+                        >
+                          {t.resume}
+                        </Button>
+                      ) : null}
+                      {canRunCachedInstaller ? (
+                        <Button
+                          key={`cache-launch-${entry.id}`}
+                          size="xs"
+                          variant="solid"
+                          tone="accent"
+                          icon="play"
+                          disabled={isCacheBusy}
+                          onPress={() => void launchInstallerFromCache(entry.cliId)}
+                        >
+                          {t.runInstaller}
+                        </Button>
+                      ) : null}
                       <Button
-                        key={`cache-resume-${entry.id}`}
+                        key={`cache-delete-${entry.id}`}
                         size="xs"
-                        variant="solid"
-                        tone="accent"
-                        icon="play"
+                        variant="outline"
+                        tone="danger"
+                        icon="delete"
                         disabled={isCacheBusy}
-                        onPress={() => void resumeCacheEntry(entry.cliId)}
+                        onPress={() => void removeCacheEntry(entry.id)}
                       >
-                        {t.resume}
+                        {t.deleteCacheItem}
                       </Button>
-                    ) : null}
-                    <Button
-                      key={`cache-delete-${entry.id}`}
-                      size="xs"
-                      variant="outline"
-                      tone="danger"
-                      icon="delete"
-                      disabled={isCacheBusy}
-                      onPress={() => void removeCacheEntry(entry.id)}
-                    >
-                      {t.deleteCacheItem}
-                    </Button>
-                  </Row>
-                </Box>
-              ))}
+                    </Row>
+                  </Box>
+                )
+              })}
             </Stack>
           )}
         </Stack>

@@ -31,13 +31,17 @@ import {
   cancelCliJob,
   cardActionBusyByCli,
   cardActionErrorByCli,
+  cardActionFeedbackByCli,
   commandErrorByCli,
   commandLoadingCliIds,
   commandPreviewsByCli,
   confirmUninstallCliIds,
   dismissJob,
   getInstallOptions,
+  launchDesktopApp,
+  launchInstaller,
   openCommandCliIds,
+  openExternalUrl,
   openInstallCliIds,
   openLogJobIds,
   setConfirmUninstall,
@@ -48,6 +52,8 @@ import {
   updateInstallOptions,
   updatePerCliProxy
 } from '../state.ts'
+
+const DESKTOP_NETWORK_FEED_IDS = new Set(['cursor', 'dsh', 'codex-desktop', 'orca-opencode'])
 
 const ACTIVE_JOB_STATUSES = new Set<DownloadJobStatus>([
   'queued',
@@ -81,6 +87,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
   const t = getStrings(locale)
   const busyMap = read(cardActionBusyByCli)
   const errorMap = read(cardActionErrorByCli)
+  const feedbackMap = read(cardActionFeedbackByCli)
   const openCmdMap = read(openCommandCliIds)
   const cmdLoadingMap = read(commandLoadingCliIds)
   const cmdPreviewMap = read(commandPreviewsByCli)
@@ -91,6 +98,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
 
   const isBusy = Boolean(busyMap[item.id])
   const actionError = errorMap[item.id] ?? null
+  const actionFeedback = feedbackMap[item.id] ?? null
   const isCmdOpen = Boolean(openCmdMap[item.id])
   const isCmdLoading = Boolean(cmdLoadingMap[item.id])
   const cmdPreview = cmdPreviewMap[item.id] ?? null
@@ -129,16 +137,28 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
       ? `${t.latestLabel}: ${item.latestVersion}`
       : null
 
+  const releaseUrl = item.releasePageUrl ?? item.updateDownloadUrl
+  const showDesktopProxySelect = DESKTOP_NETWORK_FEED_IDS.has(item.id)
+  const hasDesktopActions =
+    isJobActive ||
+    item.canDownloadInstaller ||
+    Boolean(item.downloadedInstallerPath) ||
+    Boolean(releaseUrl) ||
+    item.canLaunchApp ||
+    showDesktopProxySelect
+
   return (
     <Card title={item.name} description={item.description}>
       <Stack gap="sm">
         <Row gap="xs" wrap align="center">
           <Badge tone="neutral">{categoryLabel(item.category, locale)}</Badge>
           {item.readOnly ? <Badge tone="neutral">{t.readOnlyBadge}</Badge> : null}
-          {!item.readOnly && item.status === 'update-available' ? (
+          {item.status === 'update-available' ? (
             <Badge tone="accent">{t.updateAvailable}</Badge>
           ) : null}
-          {!item.readOnly && item.status === 'up-to-date' && item.installed ? (
+          {(item.status === 'up-to-date' ||
+            (item.readOnly && item.status === 'app-managed' && Boolean(item.latestVersion))) &&
+          item.installed ? (
             <Badge tone="success">{t.upToDate}</Badge>
           ) : null}
           {item.supportsDirectChinaMirror ? (
@@ -166,6 +186,11 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
           {item.readOnly && item.readOnlyReason ? (
             <Text size="xs" muted>
               {item.readOnlyReason}
+            </Text>
+          ) : null}
+          {item.updateCheckNote ? (
+            <Text size="xs" muted>
+              {item.updateCheckNote}
             </Text>
           ) : null}
           {item.checkError ? (
@@ -300,6 +325,137 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
               onChange={(val) => void updatePerCliProxy(item.id, val as CliProxyOverride)}
             />
           </Row>
+        ) : hasDesktopActions ? (
+          <Row gap="xs" wrap align="center" justify="between">
+            <Row gap="xs" wrap align="center">
+              {isJobActive && job ? (
+                <Button
+                  key={`cancel-job-${item.id}`}
+                  size="xs"
+                  variant="outline"
+                  tone="danger"
+                  icon="stop"
+                  disabled={isBusy}
+                  onPress={() => void cancelCliJob(item.id, job.jobId)}
+                >
+                  {t.cancelJob}
+                </Button>
+              ) : null}
+              {isJobActive && job ? (
+                <Text size="xs" muted>
+                  {t.cancelPreservesPart}
+                </Text>
+              ) : null}
+
+              {!isJobActive && (item.canDownloadInstaller || item.downloadedInstallerPath) && item.downloadedInstallerPath ? (
+                <Button
+                  key={`launch-installer-${item.id}`}
+                  size="xs"
+                  variant="solid"
+                  tone="accent"
+                  icon="play"
+                  disabled={isBusy}
+                  onPress={() => void launchInstaller(item.id)}
+                >
+                  {t.runInstaller}
+                </Button>
+              ) : null}
+
+              {!isJobActive && item.canDownloadInstaller && item.downloadedInstallerPath ? (
+                <Button
+                  key={`redownload-installer-${item.id}`}
+                  size="xs"
+                  variant="outline"
+                  icon="refresh"
+                  disabled={isBusy}
+                  onPress={() =>
+                    void startCliAction({ cliId: item.id, action: 'download-installer' })
+                  }
+                >
+                  {t.redownloadInstaller}
+                </Button>
+              ) : null}
+
+              {!isJobActive &&
+              item.canDownloadInstaller &&
+              !item.downloadedInstallerPath &&
+              item.hasPartialDownload ? (
+                <Button
+                  key={`resume-installer-${item.id}`}
+                  size="xs"
+                  variant="solid"
+                  tone="accent"
+                  icon="play"
+                  disabled={isBusy}
+                  onPress={() => void startCliAction({ cliId: item.id, action: 'resume' })}
+                >
+                  {t.resumeInstaller}
+                </Button>
+              ) : null}
+
+              {!isJobActive &&
+              item.canDownloadInstaller &&
+              !item.downloadedInstallerPath &&
+              !item.hasPartialDownload ? (
+                <Button
+                  key={`download-installer-${item.id}`}
+                  size="xs"
+                  variant="solid"
+                  tone="accent"
+                  icon="download"
+                  disabled={isBusy}
+                  onPress={() =>
+                    void startCliAction({ cliId: item.id, action: 'download-installer' })
+                  }
+                >
+                  {t.downloadInstaller}
+                </Button>
+              ) : null}
+
+              {!isJobActive && releaseUrl ? (
+                <Button
+                  key={`open-release-${item.id}`}
+                  size="xs"
+                  variant="outline"
+                  icon="open-external"
+                  disabled={isBusy}
+                  onPress={() => void openExternalUrl(item.id, releaseUrl)}
+                >
+                  {t.openRelease}
+                </Button>
+              ) : null}
+
+              {!isJobActive && item.canLaunchApp ? (
+                <Button
+                  key={`launch-app-${item.id}`}
+                  size="xs"
+                  variant="outline"
+                  icon="rocket"
+                  disabled={isBusy}
+                  onPress={() => void launchDesktopApp(item.id)}
+                >
+                  {t.launchApp}
+                </Button>
+              ) : null}
+            </Row>
+
+            {showDesktopProxySelect ? (
+              <Select
+                key={`proxy-select-${item.id}`}
+                label={`${t.proxyOverrideLabel} ${item.name}`}
+                labelHidden
+                value={item.proxyOverride}
+                options={proxyOptions}
+                onChange={(val) => void updatePerCliProxy(item.id, val as CliProxyOverride)}
+              />
+            ) : null}
+          </Row>
+        ) : null}
+
+        {actionFeedback ? (
+          <Callout key={`action-feedback-${item.id}`} tone="success">
+            {actionFeedback}
+          </Callout>
         ) : null}
 
         {actionError ? (

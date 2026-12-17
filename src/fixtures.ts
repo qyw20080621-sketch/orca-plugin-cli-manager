@@ -243,9 +243,37 @@ export function createRichFixtureState(overrides: Partial<CliManagerState> = {})
           ...base,
           installed: true,
           installedVersion: '0.3.0-rc.3',
+          latestVersion: '0.3.0-rc.3',
           installedPath:
             'C:\\Users\\Admin\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe',
           status: 'app-managed',
+          canLaunchApp: true
+        }
+      case 'cursor':
+        return {
+          ...base,
+          installed: true,
+          installedVersion: '3.27.22',
+          latestVersion: '3.35.4',
+          installedPath: 'C:\\Users\\Admin\\AppData\\Local\\Programs\\cursor\\Cursor.exe',
+          status: 'update-available',
+          updateDownloadUrl:
+            'https://downloads.cursor.com/production/99999999999999999999999999999999/win32/x64/user-setup/CursorUserSetup-x64-3.35.4.exe',
+          releasePageUrl: 'https://cursor.com/downloads',
+          canDownloadInstaller: true,
+          canLaunchApp: true
+        }
+      case 'codex-desktop':
+        return {
+          ...base,
+          installed: true,
+          installedVersion: '0.178.0-alpha.5',
+          latestVersion: '0.178.0',
+          installedPath:
+            'C:\\Program Files\\WindowsApps\\OpenAI.Codex_0.178.0.0_x64__2p2nqsd0c76g0\\app\\Codex.exe',
+          status: 'update-available',
+          releasePageUrl: 'https://github.com/openai/codex/releases/tag/rust-v0.178.0',
+          canDownloadInstaller: false,
           canLaunchApp: true
         }
       case 'orca-opencode':
@@ -253,6 +281,7 @@ export function createRichFixtureState(overrides: Partial<CliManagerState> = {})
           ...base,
           installed: true,
           installedVersion: '2.5.1',
+          latestVersion: '2.5.1',
           installedPath:
             'C:\\Users\\Admin\\AppData\\Roaming\\orca\\agent-runtimes\\opencode\\2.5.1\\opencode.exe',
           status: 'app-managed'
@@ -331,5 +360,28 @@ export function createEmptyFixtureState(): CliManagerState {
     },
     systemProxy: { enabled: false, proxyUrl: null, source: 'none' },
     cache: []
+  }
+}
+
+export function createFixtureLaunchHandlers(getState: () => CliManagerState) {
+  return {
+    'cli.launchInstaller': (input: { cliId: string }) => {
+      const item = getState().items.find((i) => i.id === input.cliId)
+      return {
+        launched: true,
+        installerPath:
+          item?.downloadedInstallerPath ??
+          `C:\\Users\\Admin\\.orca\\cli-manager\\cache\\${input.cliId}-installer.exe`
+      }
+    },
+    'cli.launchDesktopApp': (input: { cliId: string }) => {
+      const item = getState().items.find((i) => i.id === input.cliId)
+      return {
+        launched: true,
+        appPath:
+          item?.installedPath ??
+          `C:\\Users\\Admin\\AppData\\Local\\Programs\\${input.cliId}\\${input.cliId}.exe`
+      }
+    }
   }
 }

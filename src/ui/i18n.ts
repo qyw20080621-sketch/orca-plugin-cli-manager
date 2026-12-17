@@ -76,7 +76,7 @@ export function categoryLabel(category: CliCategory, locale: Locale): string {
     case 'uv':
       return 'uv'
     case 'desktop':
-      return locale === 'zh' ? '桌面端托管' : 'App-managed'
+      return locale === 'zh' ? '桌面托管' : 'App-managed'
   }
 }
 
@@ -252,6 +252,15 @@ export interface UiStrings {
   update: string
   reinstall: string
   install: string
+  runInstaller: string
+  redownloadInstaller: string
+  resumeInstaller: string
+  downloadInstaller: string
+  openRelease: string
+  launchApp: string
+  launchedInstallerFeedback: (installerPath: string) => string
+  launchedAppFeedback: (appPath: string) => string
+  openExternalUnavailable: string
   commands: string
   hideCommands: string
   uninstall: string
@@ -354,6 +363,15 @@ const EN_STRINGS: UiStrings = {
   update: 'Update',
   reinstall: 'Reinstall',
   install: 'Install',
+  runInstaller: 'Run Installer',
+  redownloadInstaller: 'Re-download Installer',
+  resumeInstaller: 'Resume Installer',
+  downloadInstaller: 'Download Installer',
+  openRelease: 'Open Release',
+  launchApp: 'Launch App',
+  launchedInstallerFeedback: (installerPath) => `Launched installer: ${installerPath}`,
+  launchedAppFeedback: (appPath) => `Launched app: ${appPath}`,
+  openExternalUnavailable: 'Unable to open external release link.',
   commands: 'Commands',
   hideCommands: 'Hide Commands',
   uninstall: 'Uninstall',
@@ -459,6 +477,15 @@ const ZH_STRINGS: UiStrings = {
   update: '更新',
   reinstall: '重装',
   install: '安装',
+  runInstaller: '运行安装向导',
+  redownloadInstaller: '重新下载安装包',
+  resumeInstaller: '继续下载安装包',
+  downloadInstaller: '断点下载安装包',
+  openRelease: '打开下载 / Release 页',
+  launchApp: '打开应用检查更新',
+  launchedInstallerFeedback: (installerPath) => `已启动安装程序: ${installerPath}`,
+  launchedAppFeedback: (appPath) => `已启动应用: ${appPath}`,
+  openExternalUnavailable: '无法打开外部发布页面。',
   commands: '查看命令',
   hideCommands: '收起命令',
   uninstall: '卸载',

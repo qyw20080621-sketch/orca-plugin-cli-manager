@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "cli-manager",
   "name": "CLI Manager",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Proxy-aware, byte-range resumable CLI installer, updater, and cache manager for AI coding CLIs.",
   "author": {
     "name": "Owen Qiao",

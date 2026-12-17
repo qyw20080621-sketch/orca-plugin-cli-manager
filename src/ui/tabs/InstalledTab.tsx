@@ -40,13 +40,13 @@ export function InstalledTab({ state, locale }: InstalledTabProps) {
     (item) => (category === 'all' || item.category === category) && matchesSearch(item, query)
   )
 
-  const updatesGroup = filteredItems.filter(
-    (item) => !item.readOnly && item.status === 'update-available'
-  )
+  const updatesGroup = filteredItems.filter((item) => item.status === 'update-available')
   const installedGroup = filteredItems.filter(
     (item) => !item.readOnly && item.status !== 'update-available'
   )
-  const appManagedGroup = filteredItems.filter((item) => item.readOnly)
+  const appManagedGroup = filteredItems.filter(
+    (item) => item.readOnly && item.status !== 'update-available'
+  )
 
   const chips: readonly { id: InstalledFilterCategory; label: string }[] = [
     { id: 'all', label: t.filterAll },
