@@ -791,6 +791,10 @@ export class ResumableDownloader {
 function inferCliIdFromFileName(fileName: string): string {
   const idx = fileName.indexOf('__')
   if (idx > 0) return fileName.slice(0, idx)
+  const installerMatch = fileName.match(
+    /^([a-z0-9-]+)-\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?-installer\.(?:exe|msi)$/i
+  )
+  if (installerMatch) return installerMatch[1]
   const dot = fileName.indexOf('.')
   return dot > 0 ? fileName.slice(0, dot) : fileName
 }

@@ -79,7 +79,7 @@ test('worker RPC handlers validate inputs, persist settings, emit events, and re
 
   const state = await worker.request('cli.getState')
   assertStrictJson(state, 'cli.getState')
-  assert.equal(state.items.length, 24)
+  assert.equal(state.items.length, 25)
   assert.equal(state.systemProxy.proxyUrl, 'http://127.0.0.1:10808')
   const coldCodex = state.items.find((i) => i.id === 'codex')
   assert.equal(coldCodex?.installed, true)
@@ -151,6 +151,97 @@ test('worker RPC handlers validate inputs, persist settings, emit events, and re
 
   assert.ok(worker.posts.some((p) => p.event === 'cli.state.changed'))
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker cli.launchInstaller and cli.launchDesktopApp RPCs enforce safety and return strict JSON', async () => {
+  tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-cli-worker-desktop-'))
+  const cacheDir = path.join(tempDir, 'cache')
+  const localAppData = path.join(tempDir, 'LocalAppData')
+  const antigravityDir = path.join(localAppData, 'Programs', 'antigravity')
+  await fs.mkdir(antigravityDir, { recursive: true })
+  const antigravityExe = path.join(antigravityDir, 'Antigravity.exe')
+  await fs.writeFile(antigravityExe, 'MZ-antigravity')
+
+  await fs.mkdir(cacheDir, { recursive: true })
+  const cachedInstaller = path.join(cacheDir, 'cursor-3.35.4-installer.exe')
+  await fs.writeFile(cachedInstaller, 'MZ-cursor-setup')
+
+  const launchedCalls: { file: string; args: readonly string[] }[] = []
+
+  setWorkerEngineDepsForTest(() => ({
+    downloader: new ResumableDownloader({ cacheDir }),
+    detectSystemProxy: async () => ({
+      enabled: false,
+      proxyUrl: null,
+      source: 'none'
+    }),
+    launchDetached: async (file, args) => {
+      launchedCalls.push({ file, args })
+    },
+    adapterDeps: {
+      platform: 'win32',
+      arch: 'x64',
+      homeDir: tempDir!,
+      env: { LOCALAPPDATA: localAppData },
+      execFile: async (file, _args, opts) => {
+        if (file === 'powershell.exe' && opts?.env?.ORCA_VERSION_EXE === antigravityExe) {
+          return { exitCode: 0, stdout: '2.40.1\r\n', stderr: '' }
+        }
+        return { exitCode: 1, stdout: '', stderr: '' }
+      },
+      fetch: async (url) => {
+        if (url.includes('api2.cursor.sh')) {
+          const data = {
+            version: '3.35.4',
+            productVersion: '3.35.4',
+            url: 'https://downloads.cursor.com/production/win32/x64/CursorUserSetup-x64-3.35.4.exe'
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => data,
+            text: async () => JSON.stringify(data)
+          }
+        }
+        return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+      }
+    }
+  }))
+
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+
+  const checked = await worker.request('cli.checkUpdates', { cliIds: ['cursor', 'antigravity'] })
+  assertStrictJson(checked, 'cli.checkUpdates desktop')
+  const cursorItem = checked.state.items.find((i) => i.id === 'cursor')
+  assert.equal(cursorItem?.downloadedInstallerPath, cachedInstaller)
+  assert.equal(cursorItem?.canDownloadInstaller, true)
+
+  const agItem = checked.state.items.find((i) => i.id === 'antigravity')
+  assert.equal(agItem?.installedVersion, '2.40.1')
+  assert.equal(agItem?.canLaunchApp, true)
+  assert.equal(agItem?.updateCheckNote, 'Managed by in-app updater (no public unauthenticated feed).')
+
+  const launchInst = await worker.request('cli.launchInstaller', { cliId: 'cursor' })
+  assertStrictJson(launchInst, 'cli.launchInstaller')
+  assert.equal(launchInst.launched, true)
+  assert.equal(launchInst.installerPath, cachedInstaller)
+
+  const launchApp = await worker.request('cli.launchDesktopApp', { cliId: 'antigravity' })
+  assertStrictJson(launchApp, 'cli.launchDesktopApp')
+  assert.equal(launchApp.launched, true)
+  assert.equal(launchApp.appPath, antigravityExe)
+
+  assert.equal(launchedCalls.length, 2)
+  assert.equal(launchedCalls[0].file, cachedInstaller)
+  assert.equal(launchedCalls[1].file, antigravityExe)
+
+  await assert.rejects(
+    worker.request('cli.launchDesktopApp', { cliId: 'orca-opencode' }),
+    (err: unknown) => (err as { code?: string })?.code === 'not_permitted'
+  )
+
   await worker.deactivate()
 })
 

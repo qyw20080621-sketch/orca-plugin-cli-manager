@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import * as fs from 'node:fs/promises'
+import * as path from 'node:path'
 import type { JsonValue } from 'orca/worker'
 import type {
   CacheEntryInfo,
@@ -16,6 +18,7 @@ import {
   type AdapterDeps,
   checkCliUpdate,
   createDefaultAdapterDeps,
+  createDefaultLaunchDetached,
   executeCliAction,
   scanAllCatalog,
   type ScanOutcome
@@ -72,6 +75,7 @@ export interface EngineDeps {
   downloader?: ResumableDownloader
   adapterDeps?: Partial<AdapterDeps>
   detectSystemProxy?: (deps?: DetectSystemProxyDeps) => Promise<DetectedSystemProxy>
+  launchDetached?: (file: string, args: readonly string[]) => Promise<void>
   events?: EngineEvents
   now?: () => number
 }
@@ -83,6 +87,12 @@ interface InternalItemRuntime {
   installedPath: string | null
   checkedAt: number | null
   checkError: string | null
+  updateDownloadUrl: string | null
+  releasePageUrl: string | null
+  expectedSha256: string | null
+  expectedIntegrity: string | null
+  downloadedInstallerPath: string | null
+  updateCheckNote: string | null
 }
 
 interface ActiveJobHandle {
@@ -95,6 +105,7 @@ export class CliManagerEngine {
   private readonly downloader: ResumableDownloader
   private readonly adapterDeps: AdapterDeps
   private readonly detectSysProxyFn: (deps?: DetectSystemProxyDeps) => Promise<DetectedSystemProxy>
+  private readonly launchDetached: (file: string, args: readonly string[]) => Promise<void>
   private readonly events: EngineEvents
   private readonly now: () => number
 
@@ -117,6 +128,8 @@ export class CliManagerEngine {
     this.downloader = deps.downloader ?? new ResumableDownloader()
     this.adapterDeps = createDefaultAdapterDeps(this.downloader, deps.adapterDeps)
     this.detectSysProxyFn = deps.detectSystemProxy ?? detectSystemProxy
+    this.launchDetached =
+      deps.launchDetached ?? this.adapterDeps.launchDetached ?? createDefaultLaunchDetached()
     this.events = deps.events ?? {}
     this.now = deps.now ?? (() => Date.now())
 
@@ -127,7 +140,13 @@ export class CliManagerEngine {
         latestVersion: null,
         installedPath: null,
         checkedAt: null,
-        checkError: null
+        checkError: null,
+        updateDownloadUrl: null,
+        releasePageUrl: entry.releasePageUrl ?? null,
+        expectedSha256: null,
+        expectedIntegrity: null,
+        downloadedInstallerPath: null,
+        updateCheckNote: null
       })
     }
   }
@@ -274,7 +293,7 @@ export class CliManagerEngine {
       }
       targets = resolved
     } else {
-      targets = CLI_CATALOG.filter((e) => !e.readOnly)
+      targets = CLI_CATALOG.filter((e) => !e.readOnly || Boolean(e.supportsDesktopFeed))
     }
 
     if (!this.hasScanned) {
@@ -289,14 +308,17 @@ export class CliManagerEngine {
     const warnings: string[] = []
     let checkedCount = 0
     let updatesFound = 0
-    const checkTargets = targets.filter((e) => !e.readOnly)
+    const checkTargets = targets.filter((e) => !e.readOnly || Boolean(e.supportsDesktopFeed))
 
     await mapWithConcurrency(checkTargets, 6, async (entry) => {
       const prev = this.runtimeByCli.get(entry.id)!
       const nowMs = this.now()
       try {
         const proxy = resolveEffectiveProxy(entry.id, this.settings, this.systemProxy)
-        const outcome = await checkCliUpdate(entry, this.settings, proxy, this.adapterDeps)
+        const outcome = await checkCliUpdate(entry, this.settings, proxy, this.adapterDeps, {
+          installedVersion: prev.installedVersion,
+          installedPath: prev.installedPath
+        })
         checkedCount += 1
         if (outcome.warning) {
           warnings.push(`${entry.id}: ${outcome.warning}`)
@@ -306,7 +328,12 @@ export class CliManagerEngine {
           ...prev,
           latestVersion,
           checkedAt: nowMs,
-          checkError: null
+          checkError: null,
+          updateDownloadUrl: outcome.downloadUrl ?? null,
+          releasePageUrl: outcome.releasePageUrl ?? prev.releasePageUrl ?? entry.releasePageUrl ?? null,
+          expectedSha256: outcome.expectedSha256 ?? null,
+          expectedIntegrity: outcome.expectedIntegrity ?? null,
+          updateCheckNote: outcome.updateCheckNote ?? null
         })
         if (
           prev.installed &&
@@ -359,15 +386,33 @@ export class CliManagerEngine {
       action !== 'update' &&
       action !== 'resume' &&
       action !== 'reinstall' &&
-      action !== 'uninstall'
+      action !== 'uninstall' &&
+      action !== 'download-installer'
     ) {
       throw new PluginActionError('invalid_params', `Invalid action: ${String(action)}`)
     }
 
+    const rt = this.runtimeByCli.get(entry.id)!
     if (entry.readOnly) {
+      const isAllowedDesktopDownload =
+        entry.category === 'desktop' && (action === 'download-installer' || action === 'resume')
+      if (!isAllowedDesktopDownload) {
+        throw new PluginActionError(
+          'not_permitted',
+          entry.readOnlyReason ?? `${entry.name} is read-only`
+        )
+      }
+      if (!rt.updateDownloadUrl) {
+        throw new PluginActionError(
+          'not_permitted',
+          rt.updateCheckNote ??
+            `${entry.name} has no verified downloadable installer URL. Run Check Updates first.`
+        )
+      }
+    } else if (action === 'download-installer') {
       throw new PluginActionError(
-        'not_permitted',
-        entry.readOnlyReason ?? `${entry.name} is read-only`
+        'invalid_params',
+        `Action "download-installer" is only valid for desktop entries`
       )
     }
 
@@ -428,7 +473,8 @@ export class CliManagerEngine {
       attempt: 1,
       maxAttempts: this.settings.maxRetries + 1,
       proxyUsed: proxy.redactedProxyUrl,
-      resumable: entry.category === 'native' || entry.category === 'npm',
+      resumable:
+        entry.category === 'native' || entry.category === 'npm' || entry.category === 'desktop',
       logs: [
         `[${action}] ${entry.name} via ${proxy.redactedProxyUrl ? `proxy ${proxy.redactedProxyUrl}` : 'direct connection'}`
       ],
@@ -441,8 +487,26 @@ export class CliManagerEngine {
     this.recordJob(job)
     this.activeByCli.set(entry.id, jobId)
 
+    const effectiveVersion =
+      version ?? (entry.category === 'desktop' ? rt.latestVersion ?? undefined : undefined)
+
     const controller = new AbortController()
-    const promise = this.runJob(jobId, entry, action, version, channel, proxy, controller.signal)
+    const promise = this.runJob(
+      jobId,
+      entry,
+      action,
+      effectiveVersion,
+      channel,
+      proxy,
+      controller.signal,
+      entry.category === 'desktop'
+        ? {
+            downloadUrl: rt.updateDownloadUrl,
+            expectedSha256: rt.expectedSha256,
+            expectedIntegrity: rt.expectedIntegrity
+          }
+        : undefined
+    )
     this.activeHandles.set(jobId, { controller, promise })
 
     this.emitJobProgress(job)
@@ -877,8 +941,148 @@ export class CliManagerEngine {
       clearAll: Boolean(input?.clearAll)
     })
     this.cache = res.cache
+    for (const [cliId, rt] of this.runtimeByCli.entries()) {
+      if (rt.downloadedInstallerPath) {
+        const stillCached = this.cache.some(
+          (c) => c.cliId === cliId && c.kind === 'verified' && c.path === rt.downloadedInstallerPath
+        )
+        if (!stillCached) {
+          this.runtimeByCli.set(cliId, { ...rt, downloadedInstallerPath: null })
+        }
+      }
+    }
     this.events.onStateChanged?.('cache')
     return toStrictJson(res)
+  }
+
+  async launchInstaller(input: {
+    cliId: string
+  }): Promise<{ launched: boolean; installerPath: string }> {
+    await this.init()
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new PluginActionError('invalid_params', 'input must be an object')
+    }
+    assertNoForbiddenKeys(input, 'input')
+
+    const entry = this.requireValidatedEntry(input.cliId)
+    if (entry.category !== 'desktop') {
+      throw new PluginActionError(
+        'not_permitted',
+        `launchInstaller is only supported for desktop entries`
+      )
+    }
+
+    this.cache = await this.downloader.listCache()
+    const rt = this.runtimeByCli.get(entry.id)!
+    const installerPath = this.resolveCachedInstallerPath(entry.id, rt)
+    if (!installerPath) {
+      throw new PluginActionError(
+        'action_failed',
+        `No verified cached installer found for ${entry.name}. Download the installer first.`
+      )
+    }
+
+    const resolvedCacheDir = path.resolve(this.downloader.cacheDir)
+    const resolvedInstaller = path.resolve(installerPath)
+    const rel = path.relative(resolvedCacheDir, resolvedInstaller)
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new PluginActionError(
+        'invalid_params',
+        `Refusing to launch installer outside plugin cache directory`
+      )
+    }
+
+    const lowerPath = resolvedInstaller.toLowerCase()
+    if (!lowerPath.endsWith('.exe') && !lowerPath.endsWith('.msi')) {
+      throw new PluginActionError(
+        'invalid_params',
+        `Refusing to launch non-installer file: ${path.basename(resolvedInstaller)}`
+      )
+    }
+
+    try {
+      const st = await fs.lstat(resolvedInstaller)
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new PluginActionError('action_failed', 'Cached installer is not a regular file')
+      }
+    } catch (err) {
+      if (err instanceof PluginActionError) throw err
+      throw new PluginActionError(
+        'action_failed',
+        `Cached installer is missing on disk: ${path.basename(resolvedInstaller)}`
+      )
+    }
+
+    await this.launchDetached(resolvedInstaller, [])
+    return toStrictJson({ launched: true, installerPath: resolvedInstaller })
+  }
+
+  async launchDesktopApp(input: {
+    cliId: string
+  }): Promise<{ launched: boolean; appPath: string }> {
+    await this.init()
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new PluginActionError('invalid_params', 'input must be an object')
+    }
+    assertNoForbiddenKeys(input, 'input')
+
+    const entry = this.requireValidatedEntry(input.cliId)
+    if (entry.category !== 'desktop' || !entry.isGuiApp) {
+      throw new PluginActionError('not_permitted', `${entry.name} is not a launchable desktop app`)
+    }
+
+    if (!this.hasScanned) {
+      await this.scanInstalledInternal(false)
+    }
+
+    const rt = this.runtimeByCli.get(entry.id)!
+    if (!rt.installed || !rt.installedPath) {
+      throw new PluginActionError('action_failed', `${entry.name} is not installed`)
+    }
+
+    const resolvedAppPath = path.resolve(rt.installedPath)
+    if (!path.isAbsolute(resolvedAppPath) || !resolvedAppPath.toLowerCase().endsWith('.exe')) {
+      throw new PluginActionError(
+        'action_failed',
+        `No launchable .exe detected for ${entry.name}`
+      )
+    }
+
+    if (entry.desktopLocation) {
+      const baseEnv = this.adapterDeps.env[entry.desktopLocation.envVar]
+      if (!baseEnv) {
+        throw new PluginActionError('action_failed', `${entry.name} base directory is unavailable`)
+      }
+      const expectedDir = path.resolve(baseEnv, ...entry.desktopLocation.subPath)
+      const rel = path.relative(expectedDir, resolvedAppPath)
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new PluginActionError(
+          'not_permitted',
+          `Refusing to launch executable outside ${entry.name} install directory`
+        )
+      }
+    } else if (entry.id === 'codex-desktop') {
+      const baseName = path.basename(resolvedAppPath).toLowerCase()
+      if (baseName !== 'codex.exe' && baseName !== 'codex++.exe' && baseName !== 'chatgpt.exe') {
+        throw new PluginActionError(
+          'not_permitted',
+          `Unexpected executable name for Codex Desktop: ${path.basename(resolvedAppPath)}`
+        )
+      }
+    }
+
+    try {
+      const st = await fs.stat(resolvedAppPath)
+      if (!st.isFile()) {
+        throw new PluginActionError('action_failed', `${entry.name} executable is not a regular file`)
+      }
+    } catch (err) {
+      if (err instanceof PluginActionError) throw err
+      throw new PluginActionError('action_failed', `${entry.name} executable not found on disk`)
+    }
+
+    await this.launchDetached(resolvedAppPath, [])
+    return toStrictJson({ launched: true, appPath: resolvedAppPath })
   }
 
   private async probeSingle(
@@ -918,7 +1122,12 @@ export class CliManagerEngine {
     version: string | undefined,
     channel: string | undefined,
     proxy: ReturnType<typeof resolveEffectiveProxy>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    desktopMeta?: {
+      downloadUrl: string | null
+      expectedSha256: string | null
+      expectedIntegrity: string | null
+    }
   ): Promise<void> {
     const job = this.jobs.get(jobId)
     if (!job) return
@@ -939,6 +1148,9 @@ export class CliManagerEngine {
           action,
           version,
           channel,
+          downloadUrl: desktopMeta?.downloadUrl ?? null,
+          expectedSha256: desktopMeta?.expectedSha256 ?? null,
+          expectedIntegrity: desktopMeta?.expectedIntegrity ?? null,
           settings: this.settings,
           proxy,
           signal,
@@ -966,7 +1178,13 @@ export class CliManagerEngine {
       )
 
       const prev = this.runtimeByCli.get(entry.id)!
-      if (action === 'uninstall') {
+      if (entry.category === 'desktop') {
+        this.runtimeByCli.set(entry.id, {
+          ...prev,
+          downloadedInstallerPath: result.downloadedInstallerPath ?? prev.downloadedInstallerPath,
+          checkError: null
+        })
+      } else if (action === 'uninstall') {
         this.runtimeByCli.set(entry.id, {
           ...prev,
           installed: false,
@@ -1047,6 +1265,31 @@ export class CliManagerEngine {
     this.events.onJobProgress?.(toStrictJson(cloneJob(job)))
   }
 
+  private resolveCachedInstallerPath(cliId: string, rt: InternalItemRuntime): string | null {
+    const verifiedDesktopInstallers = this.cache.filter(
+      (c) =>
+        c.cliId === cliId &&
+        c.kind === 'verified' &&
+        (c.fileName.toLowerCase().endsWith('.exe') || c.fileName.toLowerCase().endsWith('.msi'))
+    )
+    if (verifiedDesktopInstallers.length === 0) {
+      return null
+    }
+    if (rt.latestVersion) {
+      const exactExe = `${cliId}-${rt.latestVersion}-installer.exe`
+      const exactMsi = `${cliId}-${rt.latestVersion}-installer.msi`
+      const exact = verifiedDesktopInstallers.find(
+        (c) => c.fileName === exactExe || c.fileName === exactMsi
+      )
+      return exact ? exact.path : null
+    }
+    if (rt.downloadedInstallerPath) {
+      const match = verifiedDesktopInstallers.find((c) => c.path === rt.downloadedInstallerPath)
+      if (match) return match.path
+    }
+    return null
+  }
+
   private buildState(): CliManagerState {
     const partialByCli = new Map<string, { bytes: number; totalBytes: number | null }>()
     for (const c of this.cache) {
@@ -1062,6 +1305,13 @@ export class CliManagerEngine {
       const partial = partialByCli.get(entry.id) ?? null
       const activeJobId = this.activeByCli.get(entry.id) ?? null
       const proxyOverride: CliProxyOverride = this.settings.perCliProxy[entry.id] ?? 'inherit'
+      const downloadedInstallerPath =
+        entry.category === 'desktop' ? this.resolveCachedInstallerPath(entry.id, rt) : null
+      const canLaunchApp =
+        entry.category === 'desktop' &&
+        Boolean(entry.isGuiApp) &&
+        rt.installed &&
+        Boolean(rt.installedPath && rt.installedPath.toLowerCase().endsWith('.exe'))
 
       const status = computeItemStatus(entry, rt)
       return {
@@ -1086,7 +1336,13 @@ export class CliManagerEngine {
         hasPartialDownload: partial !== null && partial.bytes > 0,
         partialBytes: partial?.bytes ?? 0,
         totalBytes: partial?.totalBytes ?? null,
-        activeJobId
+        activeJobId,
+        updateDownloadUrl: rt.updateDownloadUrl,
+        releasePageUrl: rt.releasePageUrl ?? entry.releasePageUrl ?? null,
+        downloadedInstallerPath,
+        canDownloadInstaller: entry.category === 'desktop' && Boolean(rt.updateDownloadUrl),
+        canLaunchApp,
+        updateCheckNote: rt.updateCheckNote
       }
     })
 
@@ -1109,9 +1365,6 @@ export class CliManagerEngine {
 }
 
 function computeItemStatus(entry: CliCatalogEntry, rt: InternalItemRuntime): CliStatusKind {
-  if (entry.readOnly) {
-    return rt.installed ? 'app-managed' : 'not-installed'
-  }
   if (rt.checkError) {
     return 'error'
   }
@@ -1120,6 +1373,9 @@ function computeItemStatus(entry: CliCatalogEntry, rt: InternalItemRuntime): Cli
   }
   if (rt.latestVersion && compareVersions(rt.installedVersion, rt.latestVersion) < 0) {
     return 'update-available'
+  }
+  if (entry.readOnly) {
+    return 'app-managed'
   }
   return 'up-to-date'
 }

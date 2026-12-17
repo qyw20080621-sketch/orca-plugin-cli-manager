@@ -9,6 +9,8 @@ import {
   type ExecResult,
   type FetchResponseLike,
   findBinaryOnPath,
+  parseAppUpdateYml,
+  parseElectronUpdaterYml,
   resolveNpmInstallPlan,
   resolveWindowsCommandInvocation,
   selectGithubReleaseAsset
@@ -16,7 +18,7 @@ import {
 import { CLI_CATALOG } from './catalog.ts'
 import { ResumableDownloader } from './downloader.ts'
 import { CliManagerEngine } from './engine.ts'
-import { PluginActionError } from './json.ts'
+import { compareVersions, PluginActionError } from './json.ts'
 import { DEFAULT_PROXY_SETTINGS, resolveEffectiveProxy } from './proxy.ts'
 
 async function withTempHome<T>(fn: (homeDir: string) => Promise<T>): Promise<T> {
@@ -43,7 +45,7 @@ function makeJsonResponse(data: unknown, status = 200): FetchResponseLike {
 }
 
 describe('CliManagerEngine, catalog, and 4-category adapters', () => {
-  test('catalog contains 24 CLIs across all 4 categories', () => {
+  test('catalog contains 25 CLIs across all 4 categories', () => {
     const counts = { native: 0, npm: 0, uv: 0, desktop: 0 }
     for (const item of CLI_CATALOG) {
       counts[item.category] += 1
@@ -51,8 +53,8 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
     assert.equal(counts.native, 3)
     assert.equal(counts.npm, 15)
     assert.equal(counts.uv, 2)
-    assert.equal(counts.desktop, 4)
-    assert.equal(CLI_CATALOG.length, 24)
+    assert.equal(counts.desktop, 5)
+    assert.equal(CLI_CATALOG.length, 25)
   })
 
   test('scans npm (including VS Code copilot-shim non-installed), uv, grok, and desktop read-only dirs', async () => {
@@ -623,9 +625,12 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
       const localAppData = path.join(homeDir, 'LocalAppData')
       const appData = path.join(homeDir, 'AppData')
 
-      // Antigravity plain text `version` file + orca-opencode versioned subdir `2.5.1`
-      await fs.mkdir(path.join(localAppData, 'Programs', 'antigravity'), { recursive: true })
-      await fs.writeFile(path.join(localAppData, 'Programs', 'antigravity', 'version'), '44.9.1\n')
+      // Antigravity Electron `version` file (44.9.1) is ignored in favor of real Antigravity.exe FileVersion (2.40.1)
+      const antigravityDir = path.join(localAppData, 'Programs', 'antigravity')
+      const antigravityExe = path.join(antigravityDir, 'Antigravity.exe')
+      await fs.mkdir(antigravityDir, { recursive: true })
+      await fs.writeFile(path.join(antigravityDir, 'version'), '44.9.1\n')
+      await fs.writeFile(antigravityExe, 'MZ-antigravity')
       await fs.mkdir(path.join(appData, 'orca', 'agent-runtimes', 'opencode', '2.5.1'), {
         recursive: true
       })
@@ -637,7 +642,10 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
         homeDir,
         env: { LOCALAPPDATA: localAppData, APPDATA: appData },
         downloader: dl,
-        execFile: async (file, args) => {
+        execFile: async (file, args, opts) => {
+          if (file === 'powershell.exe' && opts?.env?.ORCA_VERSION_EXE === antigravityExe) {
+            return { exitCode: 0, stdout: '2.40.1\r\n', stderr: '' }
+          }
           if (file === 'where.exe' && args[0] === 'openclaw') {
             return {
               exitCode: 0,
@@ -688,8 +696,11 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
       assert.equal(state.systemProxy.proxyUrl, 'http://***@127.0.0.1:10808')
 
       const byId = new Map(state.items.map((i) => [i.id, i]))
-      assert.equal(byId.get('antigravity')?.installedVersion, '44.9.1')
+      assert.equal(byId.get('antigravity')?.installedVersion, '2.40.1')
+      assert.equal(byId.get('antigravity')?.installedPath, antigravityExe)
+      assert.equal(byId.get('antigravity')?.canLaunchApp, true)
       assert.equal(byId.get('orca-opencode')?.installedVersion, '2.5.1')
+      assert.equal(byId.get('orca-opencode')?.canLaunchApp, false)
       assert.equal(byId.get('copilot')?.installed, false)
 
       // Grok update check resolves official x.ai/cli/stable pointer
@@ -785,6 +796,400 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
       assert.equal(checked.state.items.find((i) => i.id === 'codex')?.installed, true)
       assert.equal(checked.state.items.find((i) => i.id === 'codex')?.status, 'update-available')
       assert.deepEqual(stateChangedReasons, ['check'])
+    })
+  })
+
+  test('compareVersions handles prerelease vs final release and numeric prerelease tokens', () => {
+    assert.ok(compareVersions('0.178.0-alpha.5', '0.178.0') < 0)
+    assert.ok(compareVersions('0.178.0', '0.178.0-alpha.5') > 0)
+    assert.equal(compareVersions('0.3.0-rc.3', '0.3.0-rc.3'), 0)
+    assert.ok(compareVersions('0.3.0-rc.3', '0.3.0-rc.10') < 0)
+    assert.ok(compareVersions('3.27.22', '3.35.4') < 0)
+  })
+
+  test('parses DSH app-update.yml and folded-scalar develop.yml cleanly', () => {
+    const appUpdate = parseAppUpdateYml(`
+provider: generic
+url: https://download.deepseek.com/dsh-desk/feeds/win-x64/
+channel: develop
+updaterCacheDirName: '@deepseek-aidsh-desktop-updater'
+`)
+    assert.equal(appUpdate.url, 'https://download.deepseek.com/dsh-desk/feeds/win-x64/')
+    assert.equal(appUpdate.channel, 'develop')
+
+    const parsed = parseElectronUpdaterYml(`
+version: 0.3.0-rc.3
+files:
+  - url: >-
+      https://download.deepseek.com/dsh-desk/bin/win-x64/develop/deepseek-harness-0.3.0-rc.3-win-x64.exe
+    sha512: >-
+      8vjzBEcfNt7WKklA+vGba7qv/wID+muSCS/488vH2urmnznb/4AA5KNCZxTB3HqUUWpQB5qxnyw/QDjX352gDQ==
+    size: 312768616
+path: >-
+  https://download.deepseek.com/dsh-desk/bin/win-x64/develop/deepseek-harness-0.3.0-rc.3-win-x64.exe
+sha512: >-
+  8vjzBEcfNt7WKklA+vGba7qv/wID+muSCS/488vH2urmnznb/4AA5KNCZxTB3HqUUWpQB5qxnyw/QDjX352gDQ==
+releaseDate: '2026-12-16T08:12:49.377Z'
+stagingPercentage: 100
+`)
+    assert.equal(parsed.version, '0.3.0-rc.3')
+    assert.equal(
+      parsed.url,
+      'https://download.deepseek.com/dsh-desk/bin/win-x64/develop/deepseek-harness-0.3.0-rc.3-win-x64.exe'
+    )
+    assert.equal(
+      parsed.sha512,
+      '8vjzBEcfNt7WKklA+vGba7qv/wID+muSCS/488vH2urmnznb/4AA5KNCZxTB3HqUUWpQB5qxnyw/QDjX352gDQ=='
+    )
+    assert.equal(parsed.size, 312768616)
+  })
+
+  test('desktop detection (WindowsApps Codex, Cursor, DSH, Antigravity), live feeds, HTTPS validation, resumable download-installer, and safe launch RPCs', async () => {
+    await withTempHome(async (homeDir) => {
+      const localAppData = path.join(homeDir, 'LocalAppData')
+      const appData = path.join(homeDir, 'AppData')
+
+      // 1) Cursor with product.json 3.27.22 + Cursor.exe
+      const cursorDir = path.join(localAppData, 'Programs', 'cursor')
+      await fs.mkdir(path.join(cursorDir, 'resources', 'app'), { recursive: true })
+      await fs.writeFile(
+        path.join(cursorDir, 'resources', 'app', 'product.json'),
+        JSON.stringify({ version: '3.27.22' })
+      )
+      const cursorExe = path.join(cursorDir, 'Cursor.exe')
+      await fs.writeFile(cursorExe, 'MZ-cursor')
+
+      // 2) DeepSeek Harness with Electron `version` (44.11.5 - must be ignored), DeepSeek Harness.exe (0.3.0-rc.3), and app-update.yml
+      const dshDir = path.join(localAppData, 'Programs', 'DeepSeek Harness')
+      await fs.mkdir(path.join(dshDir, 'resources'), { recursive: true })
+      await fs.writeFile(path.join(dshDir, 'version'), '44.11.5\n')
+      const dshExe = path.join(dshDir, 'DeepSeek Harness.exe')
+      await fs.writeFile(dshExe, 'MZ-dsh')
+      await fs.writeFile(
+        path.join(dshDir, 'resources', 'app-update.yml'),
+        'provider: generic\nurl: https://download.deepseek.com/dsh-desk/feeds/win-x64/\nchannel: develop\n'
+      )
+
+      // 3) Fake WindowsApps OpenAI.Codex MSIX install location
+      const msixDir = path.join(homeDir, 'WindowsApps', 'OpenAI.Codex_26.1212.2500.0_x64')
+      await fs.mkdir(path.join(msixDir, 'app', 'resources'), { recursive: true })
+      const codexCliExe = path.join(msixDir, 'app', 'resources', 'codex.exe')
+      const codexGuiExe = path.join(msixDir, 'app', 'Codex.exe')
+      await fs.writeFile(codexCliExe, 'MZ-codex-cli')
+      await fs.writeFile(codexGuiExe, 'MZ-codex-gui')
+
+      // 4) Antigravity + Orca OpenCode
+      const agDir = path.join(localAppData, 'Programs', 'antigravity')
+      await fs.mkdir(agDir, { recursive: true })
+      await fs.writeFile(path.join(agDir, 'version'), '44.9.1\n')
+      const agExe = path.join(agDir, 'Antigravity.exe')
+      await fs.writeFile(agExe, 'MZ-antigravity')
+
+      const orcaOcDir = path.join(appData, 'orca', 'agent-runtimes', 'opencode', '2.5.1')
+      await fs.mkdir(orcaOcDir, { recursive: true })
+      await fs.writeFile(path.join(orcaOcDir, 'opencode.exe'), 'MZ-opencode')
+
+      // Prepare fake Cursor installer bytes + SHA-512 for resumable download test
+      const installerPayload = Buffer.from('MZ-verified-cursor-installer-3.35.4')
+      const installerSha512B64 = createHash('sha512').update(installerPayload).digest('base64')
+      let returnBadCursorUrl = false
+      let partialSent = false
+
+      const dl = new ResumableDownloader({
+        cacheDir: path.join(homeDir, 'cache'),
+        pollIntervalMs: 20,
+        retryBaseDelayMs: 5,
+        runCurl: async (args) => {
+          const urlArg = args[args.length - 1]
+          if (args.includes('--head')) {
+            return {
+              exitCode: 0,
+              stdout: `HTTP/1.1 200 OK\r\nContent-Length: ${installerPayload.length}\r\nETag: "cursor-3354"\r\nAccept-Ranges: bytes\r\n\r\n`,
+              stderr: ''
+            }
+          }
+          const outIdx = args.indexOf('--output')
+          const outPath = outIdx >= 0 ? args[outIdx + 1] : ''
+          if (!outPath || !urlArg.includes('CursorUserSetup-x64-3.35.4.exe')) {
+            return { exitCode: 22, stdout: '', stderr: 'HTTP 404' }
+          }
+          if (!partialSent) {
+            partialSent = true
+            await fs.writeFile(outPath, installerPayload.subarray(0, 10))
+            return { exitCode: 18, stdout: '', stderr: 'transfer closed with outstanding read data remaining' }
+          }
+          // Verify resume (`-C -`) resumes from partial .part and finishes the rest
+          const existing = await fs.readFile(outPath)
+          assert.equal(args.includes('-C'), true)
+          assert.equal(existing.length, 10)
+          await fs.writeFile(outPath, installerPayload)
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+      })
+
+      const launchedCalls: { file: string; args: readonly string[] }[] = []
+
+      const engine = new CliManagerEngine({
+        downloader: dl,
+        detectSystemProxy: async () => ({ enabled: false, proxyUrl: null, source: 'none' }),
+        launchDetached: async (file, args) => {
+          launchedCalls.push({ file, args })
+        },
+        adapterDeps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: { LOCALAPPDATA: localAppData, APPDATA: appData },
+          execFile: async (file, args, opts) => {
+            if (file === 'powershell.exe') {
+              const cmd = args.join(' ')
+              if (cmd.includes('Get-AppxPackage')) {
+                return { exitCode: 0, stdout: `${msixDir}\r\n`, stderr: '' }
+              }
+              if (opts?.env?.ORCA_VERSION_EXE === dshExe) {
+                return { exitCode: 0, stdout: '0.3.0-rc.3\r\n', stderr: '' }
+              }
+              if (opts?.env?.ORCA_VERSION_EXE === agExe) {
+                return { exitCode: 0, stdout: '2.40.1\r\n', stderr: '' }
+              }
+            }
+            if (file === codexCliExe && args[0] === '--version') {
+              return { exitCode: 0, stdout: 'codex-cli 0.178.0-alpha.5\r\n', stderr: '' }
+            }
+            return { exitCode: 1, stdout: '', stderr: '' }
+          },
+          fetch: async (url) => {
+            if (url.startsWith('https://api2.cursor.sh/updates/api/update/win32-x64-user/cursor/3.27.22/stable')) {
+              return makeJsonResponse({
+                version: '3.35.4',
+                productVersion: '3.35.4',
+                url: returnBadCursorUrl
+                  ? 'http://evil.example.com/CursorSetup.exe'
+                  : 'https://downloads.cursor.com/production/abc/win32/x64/user-setup/CursorUserSetup-x64-3.35.4.exe'
+              })
+            }
+            if (url === 'https://download.deepseek.com/dsh-desk/feeds/win-x64/develop.yml') {
+              const yml = `version: 0.4.0-rc.1\nfiles:\n  - url: >-\n      https://download.deepseek.com/dsh-desk/bin/win-x64/develop/deepseek-harness-0.4.0-rc.1-win-x64.exe\n    sha512: >-\n      ${installerSha512B64}\n    size: 312768616\n`
+              return { ok: true, status: 200, json: async () => ({}), text: async () => yml }
+            }
+            if (url === 'https://api.github.com/repos/openai/codex/releases/latest') {
+              return makeJsonResponse({
+                tag_name: 'rust-v0.178.0',
+                html_url: 'https://github.com/openai/codex/releases/tag/rust-v0.178.0'
+              })
+            }
+            if (url === 'https://api.github.com/repos/anomalyco/opencode/releases/latest') {
+              return makeJsonResponse({
+                tag_name: 'v2.5.1',
+                html_url: 'https://github.com/anomalyco/opencode/releases/tag/v2.5.1'
+              })
+            }
+            return makeJsonResponse({}, 404)
+          }
+        }
+      })
+
+      // Scan detects all 5 desktop items with real versions & .exe paths
+      const scanned = await engine.scanInstalled()
+      const byScan = new Map(scanned.items.map((i) => [i.id, i]))
+      assert.equal(byScan.get('cursor')?.installedVersion, '3.27.22')
+      assert.equal(byScan.get('cursor')?.installedPath, cursorExe)
+      assert.equal(byScan.get('dsh')?.installedVersion, '0.3.0-rc.3')
+      assert.equal(byScan.get('dsh')?.installedPath, dshExe)
+      assert.equal(byScan.get('antigravity')?.installedVersion, '2.40.1')
+      assert.equal(byScan.get('codex-desktop')?.installed, true)
+      assert.equal(byScan.get('codex-desktop')?.installedVersion, '0.178.0-alpha.5')
+      assert.equal(byScan.get('codex-desktop')?.installedPath, codexGuiExe)
+      assert.equal(byScan.get('codex-desktop')?.canLaunchApp, true)
+      assert.equal(byScan.get('orca-opencode')?.installedVersion, '2.5.1')
+
+      // Check updates for all 5 desktop feeds
+      const checked = await engine.checkUpdates({
+        cliIds: ['cursor', 'dsh', 'codex-desktop', 'orca-opencode', 'antigravity']
+      })
+      assert.equal(checked.checkedCount, 5)
+      assert.equal(checked.updatesFound, 3) // cursor, dsh, codex-desktop (0.178.0-alpha.5 < 0.178.0)
+      assert.equal(checked.warnings.length, 0)
+
+      const byCheck = new Map(checked.state.items.map((i) => [i.id, i]))
+      assert.equal(byCheck.get('cursor')?.latestVersion, '3.35.4')
+      assert.equal(byCheck.get('cursor')?.status, 'update-available')
+      assert.equal(byCheck.get('cursor')?.canDownloadInstaller, true)
+      assert.equal(byCheck.get('cursor')?.releasePageUrl, 'https://cursor.com/downloads')
+
+      assert.equal(byCheck.get('dsh')?.latestVersion, '0.4.0-rc.1')
+      assert.equal(byCheck.get('dsh')?.status, 'update-available')
+      assert.equal(byCheck.get('dsh')?.canDownloadInstaller, true)
+
+      assert.equal(byCheck.get('codex-desktop')?.latestVersion, '0.178.0')
+      assert.equal(byCheck.get('codex-desktop')?.status, 'update-available')
+      assert.equal(
+        byCheck.get('codex-desktop')?.releasePageUrl,
+        'https://github.com/openai/codex/releases/tag/rust-v0.178.0'
+      )
+      assert.equal(byCheck.get('codex-desktop')?.canDownloadInstaller, false)
+
+      assert.equal(byCheck.get('orca-opencode')?.latestVersion, '2.5.1')
+      assert.equal(byCheck.get('orca-opencode')?.status, 'app-managed')
+
+      assert.equal(byCheck.get('antigravity')?.latestVersion, null)
+      assert.equal(
+        byCheck.get('antigravity')?.updateCheckNote,
+        'Managed by in-app updater (no public unauthenticated feed).'
+      )
+
+      // Mutating actions (install/update/reinstall/uninstall) remain strictly blocked on desktop entries
+      for (const blockedAction of ['install', 'update', 'reinstall', 'uninstall'] as const) {
+        await assert.rejects(
+          engine.startAction({ cliId: 'cursor', action: blockedAction }),
+          (err) => err instanceof PluginActionError && err.code === 'not_permitted'
+        )
+      }
+
+      // Download Cursor installer via ResumableDownloader (tests mid-stream retry + resume)
+      const dlJob = await engine.startAction({ cliId: 'cursor', action: 'download-installer' })
+      const settledDl = await engine.waitForJob(dlJob.job.jobId)
+      assert.equal(settledDl?.status, 'completed')
+      assert.equal(settledDl?.resumable, true)
+
+      const stateAfterDl = await engine.getState()
+      const expectedCachedInstaller = path.join(dl.cacheDir, 'cursor-3.35.4-installer.exe')
+      const cursorAfterDl = stateAfterDl.items.find((i) => i.id === 'cursor')
+      assert.equal(cursorAfterDl?.downloadedInstallerPath, expectedCachedInstaller)
+      // Downloading installer does NOT overwrite installedVersion/installedPath
+      assert.equal(cursorAfterDl?.installedVersion, '3.27.22')
+      assert.equal(cursorAfterDl?.installedPath, cursorExe)
+
+      // Launch downloaded installer & desktop apps
+      const instLaunch = await engine.launchInstaller({ cliId: 'cursor' })
+      assert.equal(instLaunch.launched, true)
+      assert.equal(instLaunch.installerPath, expectedCachedInstaller)
+
+      const codexLaunch = await engine.launchDesktopApp({ cliId: 'codex-desktop' })
+      assert.equal(codexLaunch.launched, true)
+      assert.equal(codexLaunch.appPath, codexGuiExe)
+
+      const agLaunch = await engine.launchDesktopApp({ cliId: 'antigravity' })
+      assert.equal(agLaunch.launched, true)
+      assert.equal(agLaunch.appPath, agExe)
+
+      assert.deepEqual(
+        launchedCalls.map((c) => c.file),
+        [expectedCachedInstaller, codexGuiExe, agExe]
+      )
+
+      // Non-GUI desktop runtime (orca-opencode) and non-desktop items cannot launch via launchDesktopApp
+      await assert.rejects(
+        engine.launchDesktopApp({ cliId: 'orca-opencode' }),
+        (err) => err instanceof PluginActionError && err.code === 'not_permitted'
+      )
+
+      // Clearing cache clears downloadedInstallerPath and blocks launchInstaller
+      await engine.clearCache({ clearAll: true })
+      const afterClear = await engine.getState()
+      assert.equal(afterClear.items.find((i) => i.id === 'cursor')?.downloadedInstallerPath, null)
+      await assert.rejects(
+        engine.launchInstaller({ cliId: 'cursor' }),
+        (err) => err instanceof PluginActionError && err.code === 'action_failed'
+      )
+
+      // Reject non-HTTPS download URL from feed
+      returnBadCursorUrl = true
+      const badCheck = await engine.checkUpdates({ cliIds: ['cursor'] })
+      assert.equal(badCheck.warnings.length, 1)
+      assert.match(badCheck.warnings[0], /Untrusted or non-HTTPS URL/i)
+    })
+  })
+
+  test('DSH download-installer enforces SRI SHA-512 verification and launchInstaller rejects non-regular/escaped files', async () => {
+    await withTempHome(async (homeDir) => {
+      const localAppData = path.join(homeDir, 'LocalAppData')
+      const dshDir = path.join(localAppData, 'Programs', 'DeepSeek Harness')
+      await fs.mkdir(path.join(dshDir, 'resources'), { recursive: true })
+      await fs.writeFile(path.join(dshDir, 'DeepSeek Harness.exe'), 'MZ-dsh')
+      await fs.writeFile(
+        path.join(dshDir, 'resources', 'app-update.yml'),
+        'provider: generic\nurl: https://download.deepseek.com/dsh-desk/feeds/win-x64/\nchannel: develop\n'
+      )
+
+      const goodBytes = Buffer.from('MZ-dsh-installer-0.4.0-rc.1')
+      const goodSha512 = createHash('sha512').update(goodBytes).digest('base64')
+      let serveCorruptBytes = true
+
+      const dl = new ResumableDownloader({
+        cacheDir: path.join(homeDir, 'cache'),
+        pollIntervalMs: 20,
+        retryBaseDelayMs: 5,
+        runCurl: async (args) => {
+          if (args.includes('--head')) {
+            return {
+              exitCode: 0,
+              stdout: `HTTP/1.1 200 OK\r\nContent-Length: ${goodBytes.length}\r\nETag: "dsh-040"\r\n\r\n`,
+              stderr: ''
+            }
+          }
+          const outIdx = args.indexOf('--output')
+          const outPath = outIdx >= 0 ? args[outIdx + 1] : ''
+          await fs.writeFile(
+            outPath,
+            serveCorruptBytes ? Buffer.from('CORRUPT-BYTES-DO-NOT-MATCH') : goodBytes
+          )
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+      })
+
+      const engine = new CliManagerEngine({
+        downloader: dl,
+        detectSystemProxy: async () => ({ enabled: false, proxyUrl: null, source: 'none' }),
+        launchDetached: async () => {},
+        adapterDeps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: { LOCALAPPDATA: localAppData },
+          execFile: async (file, _args, opts) => {
+            if (file === 'powershell.exe' && opts?.env?.ORCA_VERSION_EXE?.endsWith('DeepSeek Harness.exe')) {
+              return { exitCode: 0, stdout: '0.3.0-rc.3\r\n', stderr: '' }
+            }
+            return { exitCode: 1, stdout: '', stderr: '' }
+          },
+          fetch: async (url) => {
+            if (url === 'https://download.deepseek.com/dsh-desk/feeds/win-x64/develop.yml') {
+              const yml = `version: 0.4.0-rc.1\nfiles:\n  - url: >-\n      https://download.deepseek.com/dsh-desk/bin/win-x64/develop/deepseek-harness-0.4.0-rc.1-win-x64.exe\n    sha512: >-\n      ${goodSha512}\n    size: ${goodBytes.length}\n`
+              return { ok: true, status: 200, json: async () => ({}), text: async () => yml }
+            }
+            return makeJsonResponse({}, 404)
+          }
+        }
+      })
+
+      await engine.checkUpdates({ cliIds: ['dsh'] })
+
+      // 1) Corrupt payload fails SRI sha512 verification
+      const failJob = await engine.startAction({ cliId: 'dsh', action: 'download-installer' })
+      const settledFail = await engine.waitForJob(failJob.job.jobId)
+      assert.equal(settledFail?.status, 'failed')
+      assert.match(settledFail?.error ?? '', /SRI sha512 verification failed/i)
+
+      // 2) Valid payload passes SRI sha512 verification and populates downloadedInstallerPath
+      serveCorruptBytes = false
+      const okJob = await engine.startAction({ cliId: 'dsh', action: 'download-installer' })
+      const settledOk = await engine.waitForJob(okJob.job.jobId)
+      assert.equal(settledOk?.status, 'completed')
+
+      const state = await engine.getState()
+      const expectedExe = path.join(dl.cacheDir, 'dsh-0.4.0-rc.1-installer.exe')
+      assert.equal(state.items.find((i) => i.id === 'dsh')?.downloadedInstallerPath, expectedExe)
+
+      const launched = await engine.launchInstaller({ cliId: 'dsh' })
+      assert.equal(launched.launched, true)
+      assert.equal(launched.installerPath, expectedExe)
+
+      // Non-desktop CLI cannot invoke launchInstaller
+      await assert.rejects(
+        engine.launchInstaller({ cliId: 'codex' }),
+        (err) => err instanceof PluginActionError && err.code === 'not_permitted'
+      )
     })
   })
 })

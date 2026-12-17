@@ -85,8 +85,12 @@ export function compareVersions(aRaw: string | null, bRaw: string | null): numbe
   if (!aNorm) return -1
   if (!bNorm) return 1
 
-  const [aCore, aPre] = aNorm.split('-', 2)
-  const [bCore, bPre] = bNorm.split('-', 2)
+  const aDash = aNorm.indexOf('-')
+  const bDash = bNorm.indexOf('-')
+  const aCore = aDash >= 0 ? aNorm.slice(0, aDash) : aNorm
+  const aPre = aDash >= 0 ? aNorm.slice(aDash + 1) : ''
+  const bCore = bDash >= 0 ? bNorm.slice(0, bDash) : bNorm
+  const bPre = bDash >= 0 ? bNorm.slice(bDash + 1) : ''
   const aParts = aCore.split('.').map((n) => Number.parseInt(n, 10) || 0)
   const bParts = bCore.split('.').map((n) => Number.parseInt(n, 10) || 0)
   const maxLen = Math.max(aParts.length, bParts.length)
@@ -100,7 +104,27 @@ export function compareVersions(aRaw: string | null, bRaw: string | null): numbe
   if (!aPre && bPre) return 1
   if (aPre && !bPre) return -1
   if (aPre && bPre && aPre !== bPre) {
-    return aPre < bPre ? -1 : 1
+    const aIds = aPre.split('.')
+    const bIds = bPre.split('.')
+    const maxIds = Math.max(aIds.length, bIds.length)
+    for (let i = 0; i < maxIds; i += 1) {
+      const ai = aIds[i]
+      const bi = bIds[i]
+      if (ai === undefined) return -1
+      if (bi === undefined) return 1
+      if (ai === bi) continue
+      const aNum = /^\d+$/.test(ai)
+      const bNum = /^\d+$/.test(bi)
+      if (aNum && bNum) {
+        const an = Number.parseInt(ai, 10)
+        const bn = Number.parseInt(bi, 10)
+        if (an !== bn) return an < bn ? -1 : 1
+      } else if (aNum !== bNum) {
+        return aNum ? -1 : 1
+      } else {
+        return ai < bi ? -1 : 1
+      }
+    }
   }
   return 0
 }

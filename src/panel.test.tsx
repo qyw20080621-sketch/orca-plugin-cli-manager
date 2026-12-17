@@ -41,12 +41,12 @@ test('bilingual header auto-detects zh locale, toggles 中/EN, scans, and checks
 
   const view = await mount(panel, { host, locale: 'zh-CN' })
   assert.ok(view.find({ text: 'CLI Manager' }))
-  assert.ok(view.find({ text: '已装 8/24' }))
+  assert.ok(view.find({ text: '已装 8/25' }))
   assert.ok(view.find({ text: '3 个可更新' }))
   assert.ok(view.find({ text: '系统代理 http://127.0.0.1:10808' }))
 
   await view.press({ testId: 'locale-toggle' })
-  assert.ok(view.find({ text: '8/24 installed' }))
+  assert.ok(view.find({ text: '8/25 installed' }))
   assert.ok(view.find({ text: '3 updates' }))
   assert.ok(view.find({ text: 'System proxy http://127.0.0.1:10808' }))
 

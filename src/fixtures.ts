@@ -169,7 +169,13 @@ export function createRichFixtureState(overrides: Partial<CliManagerState> = {})
       hasPartialDownload: false,
       partialBytes: 0,
       totalBytes: null,
-      activeJobId: null
+      activeJobId: null,
+      updateDownloadUrl: null,
+      releasePageUrl: entry.releasePageUrl ?? null,
+      downloadedInstallerPath: null,
+      canDownloadInstaller: false,
+      canLaunchApp: false,
+      updateCheckNote: null
     }
 
     switch (entry.id) {
@@ -226,24 +232,29 @@ export function createRichFixtureState(overrides: Partial<CliManagerState> = {})
         return {
           ...base,
           installed: true,
-          installedVersion: '1.14.2',
+          installedVersion: '2.40.1',
           installedPath: 'C:\\Users\\Admin\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
-          status: 'app-managed'
+          status: 'app-managed',
+          canLaunchApp: true,
+          updateCheckNote: 'Managed by in-app updater (no public unauthenticated feed).'
         }
       case 'dsh':
         return {
           ...base,
           installed: true,
-          installedVersion: '0.9.0',
-          installedPath: 'C:\\Users\\Admin\\AppData\\Local\\Programs\\DeepSeek Harness\\dsh.exe',
-          status: 'app-managed'
+          installedVersion: '0.3.0-rc.3',
+          installedPath:
+            'C:\\Users\\Admin\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe',
+          status: 'app-managed',
+          canLaunchApp: true
         }
       case 'orca-opencode':
         return {
           ...base,
           installed: true,
-          installedVersion: '0.2.15',
-          installedPath: 'C:\\Users\\Admin\\AppData\\Roaming\\orca\\agent-runtimes\\opencode\\opencode.exe',
+          installedVersion: '2.5.1',
+          installedPath:
+            'C:\\Users\\Admin\\AppData\\Roaming\\orca\\agent-runtimes\\opencode\\2.5.1\\opencode.exe',
           status: 'app-managed'
         }
       case 'codex':
@@ -294,7 +305,13 @@ export function createEmptyFixtureState(): CliManagerState {
     hasPartialDownload: false,
     partialBytes: 0,
     totalBytes: null,
-    activeJobId: null
+    activeJobId: null,
+    updateDownloadUrl: null,
+    releasePageUrl: entry.releasePageUrl ?? null,
+    downloadedInstallerPath: null,
+    canDownloadInstaller: false,
+    canLaunchApp: false,
+    updateCheckNote: null
   }))
 
   return {

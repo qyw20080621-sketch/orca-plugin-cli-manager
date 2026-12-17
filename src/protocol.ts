@@ -11,7 +11,13 @@ export type CliStatusKind =
   | 'not-installed'
   | 'app-managed'
   | 'error'
-export type CliActionKind = 'install' | 'update' | 'resume' | 'reinstall' | 'uninstall'
+export type CliActionKind =
+  | 'install'
+  | 'update'
+  | 'resume'
+  | 'reinstall'
+  | 'uninstall'
+  | 'download-installer'
 export type DownloadJobStatus =
   | 'queued'
   | 'downloading'
@@ -45,6 +51,12 @@ export interface CliItemState {
   partialBytes: number
   totalBytes: number | null
   activeJobId: string | null
+  updateDownloadUrl: string | null
+  releasePageUrl: string | null
+  downloadedInstallerPath: string | null
+  canDownloadInstaller: boolean
+  canLaunchApp: boolean
+  updateCheckNote: string | null
 }
 
 export interface CliJobState {
@@ -178,6 +190,16 @@ declare module 'orca' {
     'cli.clearCache': {
       input: { ids?: string[]; clearAll?: boolean } | undefined
       output: { removedCount: number; freedBytes: number; cache: CacheEntryInfo[] }
+    }
+    /** Launches a verified cached desktop installer (.exe / .msi) downloaded by CLI Manager. */
+    'cli.launchInstaller': {
+      input: { cliId: string }
+      output: { launched: boolean; installerPath: string }
+    }
+    /** Launches a detected installed desktop application executable safely. */
+    'cli.launchDesktopApp': {
+      input: { cliId: string }
+      output: { launched: boolean; appPath: string }
     }
   }
 

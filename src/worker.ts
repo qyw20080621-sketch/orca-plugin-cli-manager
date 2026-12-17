@@ -45,6 +45,14 @@ export function registerWorkerHandlers(orca: OrcaWorkerApi, engine: CliManagerEn
   orca.panels.handle('cli.clearCache', async (input) =>
     toStrictJson(await engine.clearCache(input))
   )
+
+  orca.panels.handle('cli.launchInstaller', async (input) =>
+    toStrictJson(await engine.launchInstaller(input))
+  )
+
+  orca.panels.handle('cli.launchDesktopApp', async (input) =>
+    toStrictJson(await engine.launchDesktopApp(input))
+  )
 }
 
 export default function activate(orca: OrcaWorkerApi): void {

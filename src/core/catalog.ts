@@ -1,5 +1,7 @@
 import type { CliCategory } from '../protocol.ts'
 
+export type DesktopFeedKind = 'cursor-api' | 'electron-yml' | 'github-release' | 'in-app-only'
+
 export interface CliCatalogEntry {
   id: string
   name: string
@@ -18,6 +20,14 @@ export interface CliCatalogEntry {
     subPath: string[]
     binaryRelPath?: string[]
   }
+  /** GitHub owner/repo when different from packageOrRepo (e.g. desktop release checks). */
+  githubRepo?: string
+  /** Desktop update feed strategy. */
+  supportsDesktopFeed?: DesktopFeedKind
+  /** Public release or download page URL for desktop entries. */
+  releasePageUrl?: string
+  /** True when the desktop entry is a launchable GUI desktop application. */
+  isGuiApp?: boolean
   /** For native grok CLI. */
   gcsFallbackBase?: string
 }
@@ -290,7 +300,7 @@ export const CLI_CATALOG: readonly CliCatalogEntry[] = [
     readOnlyReason: null
   },
 
-  // Desktop / App-managed read-only (4)
+  // Desktop / App-managed read-only (5)
   {
     id: 'antigravity',
     name: 'Antigravity',
@@ -303,9 +313,12 @@ export const CLI_CATALOG: readonly CliCatalogEntry[] = [
     channelOptions: [],
     readOnly: true,
     readOnlyReason: 'Managed by the Antigravity desktop installer; read-only in CLI Manager.',
+    supportsDesktopFeed: 'in-app-only',
+    isGuiApp: true,
     desktopLocation: {
       envVar: 'LOCALAPPDATA',
-      subPath: ['Programs', 'antigravity']
+      subPath: ['Programs', 'antigravity'],
+      binaryRelPath: ['Antigravity.exe']
     }
   },
   {
@@ -316,13 +329,16 @@ export const CLI_CATALOG: readonly CliCatalogEntry[] = [
     homepage: 'https://deepseek.com',
     packageOrRepo: '%LOCALAPPDATA%\\Programs\\DeepSeek Harness',
     binaryNames: ['dsh'],
-    supportsDirectChinaMirror: false,
+    supportsDirectChinaMirror: true,
     channelOptions: [],
     readOnly: true,
     readOnlyReason: 'Managed by the DeepSeek Harness desktop installer; read-only in CLI Manager.',
+    supportsDesktopFeed: 'electron-yml',
+    isGuiApp: true,
     desktopLocation: {
       envVar: 'LOCALAPPDATA',
-      subPath: ['Programs', 'DeepSeek Harness']
+      subPath: ['Programs', 'DeepSeek Harness'],
+      binaryRelPath: ['DeepSeek Harness.exe']
     }
   },
   {
@@ -337,10 +353,31 @@ export const CLI_CATALOG: readonly CliCatalogEntry[] = [
     channelOptions: [],
     readOnly: true,
     readOnlyReason: 'Managed by the Cursor desktop auto-updater; read-only in CLI Manager.',
+    supportsDesktopFeed: 'cursor-api',
+    releasePageUrl: 'https://cursor.com/downloads',
+    isGuiApp: true,
     desktopLocation: {
       envVar: 'LOCALAPPDATA',
-      subPath: ['Programs', 'cursor']
+      subPath: ['Programs', 'cursor'],
+      binaryRelPath: ['Cursor.exe']
     }
+  },
+  {
+    id: 'codex-desktop',
+    name: 'Codex Desktop (MSIX)',
+    category: 'desktop',
+    description: 'OpenAI Codex Desktop app (Windows Store MSIX / Codex.exe, read-only).',
+    homepage: 'https://github.com/openai/codex/releases',
+    packageOrRepo: 'openai/codex',
+    binaryNames: ['codex'],
+    supportsDirectChinaMirror: false,
+    channelOptions: [],
+    readOnly: true,
+    readOnlyReason: 'Managed by Windows Store (MSIX) / Codex Desktop.',
+    githubRepo: 'openai/codex',
+    supportsDesktopFeed: 'github-release',
+    releasePageUrl: 'https://github.com/openai/codex/releases',
+    isGuiApp: true
   },
   {
     id: 'orca-opencode',
@@ -354,9 +391,14 @@ export const CLI_CATALOG: readonly CliCatalogEntry[] = [
     channelOptions: [],
     readOnly: true,
     readOnlyReason: 'Managed internally by Orca agent-runtimes; never modified by CLI Manager.',
+    githubRepo: 'anomalyco/opencode',
+    supportsDesktopFeed: 'github-release',
+    releasePageUrl: 'https://github.com/anomalyco/opencode/releases',
+    isGuiApp: false,
     desktopLocation: {
       envVar: 'APPDATA',
-      subPath: ['orca', 'agent-runtimes', 'opencode']
+      subPath: ['orca', 'agent-runtimes', 'opencode'],
+      binaryRelPath: ['opencode.exe']
     }
   }
 ]

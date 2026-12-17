@@ -1,4 +1,4 @@
-import { execFile as nodeExecFile } from 'node:child_process'
+import { execFile as nodeExecFile, spawn } from 'node:child_process'
 import * as fsSync from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -52,6 +52,7 @@ export interface AdapterDeps {
     options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal; cwd?: string }
   ) => Promise<ExecResult>
   fetch: (url: string, options?: FetchOptions) => Promise<FetchResponseLike>
+  launchDetached?: (file: string, args: readonly string[]) => Promise<void>
 }
 
 export interface ScanOutcome {
@@ -63,8 +64,11 @@ export interface ScanOutcome {
 export interface CheckUpdateOutcome {
   latestVersion: string | null
   downloadUrl?: string | null
+  releasePageUrl?: string | null
   expectedSha256?: string | null
   expectedIntegrity?: string | null
+  totalBytes?: number | null
+  updateCheckNote?: string | null
   warning?: string | null
 }
 
@@ -73,6 +77,9 @@ export interface ActionExecutionContext {
   action: CliActionKind
   version?: string
   channel?: string
+  downloadUrl?: string | null
+  expectedSha256?: string | null
+  expectedIntegrity?: string | null
   settings: ProxySettings
   proxy: EffectiveProxyResolution
   signal: AbortSignal
@@ -84,6 +91,7 @@ export interface ActionExecutionContext {
 export interface ActionExecutionResult {
   installedVersion: string | null
   installedPath: string | null
+  downloadedInstallerPath?: string | null
   resumable: boolean
 }
 
@@ -374,6 +382,35 @@ export function createCurlFetch(
   }
 }
 
+export function createDefaultLaunchDetached(): (
+  file: string,
+  args: readonly string[]
+) => Promise<void> {
+  return async (file, args) => {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(file, [...args], {
+        detached: true,
+        stdio: 'ignore',
+        shell: false
+      })
+      let settled = false
+      child.once('error', (err) => {
+        if (!settled) {
+          settled = true
+          reject(err)
+        }
+      })
+      child.once('spawn', () => {
+        if (!settled) {
+          settled = true
+          child.unref()
+          resolve()
+        }
+      })
+    })
+  }
+}
+
 export function createDefaultAdapterDeps(
   downloader: ResumableDownloader,
   overrides: Partial<AdapterDeps> = {}
@@ -387,7 +424,8 @@ export function createDefaultAdapterDeps(
     env: overrides.env ?? process.env,
     downloader,
     execFile,
-    fetch: overrides.fetch ?? createCurlFetch(execFile, platform)
+    fetch: overrides.fetch ?? createCurlFetch(execFile, platform),
+    launchDetached: overrides.launchDetached ?? createDefaultLaunchDetached()
   }
 }
 
@@ -819,7 +857,350 @@ async function scanUvEntry(
   }
 }
 
+const SAFE_CHANNEL_RE = /^[A-Za-z0-9._-]+$/
+
+export function validateHttpsWebUrl(rawUrl: string): string {
+  if (!rawUrl || typeof rawUrl !== 'string' || /[\u0000-\u0020\u007f]/.test(rawUrl.trim())) {
+    throw new PluginActionError('action_failed', 'Invalid HTTPS URL')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl.trim())
+  } catch {
+    throw new PluginActionError('action_failed', `Invalid HTTPS URL: ${rawUrl}`)
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+    throw new PluginActionError('action_failed', `Untrusted or non-HTTPS URL: ${rawUrl}`)
+  }
+  return parsed.toString()
+}
+
+export function validateHttpsInstallerUrl(rawUrl: string): string {
+  const validated = validateHttpsWebUrl(rawUrl)
+  const parsed = new URL(validated)
+  const lowerPath = parsed.pathname.toLowerCase()
+  if (!lowerPath.endsWith('.exe') && !lowerPath.endsWith('.msi')) {
+    throw new PluginActionError(
+      'action_failed',
+      `Installer URL must point to an .exe or .msi binary: ${validated}`
+    )
+  }
+  return validated
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim()
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
+function readYamlScalar(
+  lines: readonly string[],
+  startIndex: number,
+  keyIndent: number,
+  inlineRaw: string
+): { value: string; nextIndex: number } {
+  const inline = inlineRaw.trim()
+  if (inline === '>-' || inline === '>' || inline === '|-' || inline === '|') {
+    const parts: string[] = []
+    let idx = startIndex + 1
+    while (idx < lines.length) {
+      const line = lines[idx]
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) {
+        idx += 1
+        continue
+      }
+      const indent = line.length - line.trimStart().length
+      if (indent <= keyIndent) {
+        break
+      }
+      parts.push(trimmed)
+      idx += 1
+    }
+    return { value: parts.join(' ').trim(), nextIndex: idx }
+  }
+  return { value: unquoteYamlScalar(inline), nextIndex: startIndex + 1 }
+}
+
+export function parseAppUpdateYml(raw: string): { url: string | null; channel: string } {
+  const lines = raw.split(/\r?\n/)
+  let url: string | null = null
+  let channel = 'latest'
+
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) {
+      i += 1
+      continue
+    }
+    const indent = line.length - line.trimStart().length
+    if (indent === 0) {
+      const match = trimmed.match(/^([A-Za-z0-9_-]+):\s*(.*)$/)
+      if (match) {
+        const [, key, rest] = match
+        const { value, nextIndex } = readYamlScalar(lines, i, indent, rest)
+        if (key === 'url' && value) url = value
+        if (key === 'channel' && value) channel = value
+        i = nextIndex
+        continue
+      }
+    }
+    i += 1
+  }
+
+  return { url, channel }
+}
+
+export interface ParsedElectronUpdaterYml {
+  version: string | null
+  url: string | null
+  sha512: string | null
+  size: number | null
+}
+
+export function parseElectronUpdaterYml(raw: string): ParsedElectronUpdaterYml {
+  const lines = raw.split(/\r?\n/)
+  let version: string | null = null
+  let topPath: string | null = null
+  let topSha512: string | null = null
+  let topSize: number | null = null
+  const files: { url?: string; sha512?: string; size?: number }[] = []
+
+  let inFiles = false
+  let currentFile: { url?: string; sha512?: string; size?: number } | null = null
+
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) {
+      i += 1
+      continue
+    }
+    const indent = line.length - line.trimStart().length
+
+    if (indent === 0 && !trimmed.startsWith('-')) {
+      inFiles = false
+      currentFile = null
+      const match = trimmed.match(/^([A-Za-z0-9_-]+):\s*(.*)$/)
+      if (match) {
+        const [, key, rest] = match
+        if (key === 'files' && rest.trim() === '') {
+          inFiles = true
+          i += 1
+          continue
+        }
+        const { value, nextIndex } = readYamlScalar(lines, i, indent, rest)
+        if (key === 'version') version = normalizeVersionString(value)
+        else if (key === 'path' || key === 'url') topPath = value.replace(/\s+/g, '')
+        else if (key === 'sha512') topSha512 = value.replace(/\s+/g, '')
+        else if (key === 'size') {
+          const n = Number.parseInt(value, 10)
+          if (Number.isFinite(n) && n >= 0) topSize = n
+        }
+        i = nextIndex
+        continue
+      }
+      i += 1
+      continue
+    }
+
+    if (inFiles) {
+      if (trimmed.startsWith('- ')) {
+        currentFile = {}
+        files.push(currentFile)
+        const afterDash = trimmed.slice(2).trim()
+        const dashIndent = indent + 2
+        const match = afterDash.match(/^([A-Za-z0-9_-]+):\s*(.*)$/)
+        if (match) {
+          const [, key, rest] = match
+          const { value, nextIndex } = readYamlScalar(lines, i, dashIndent, rest)
+          if (key === 'url' || key === 'path') currentFile.url = value.replace(/\s+/g, '')
+          else if (key === 'sha512') currentFile.sha512 = value.replace(/\s+/g, '')
+          else if (key === 'size') {
+            const n = Number.parseInt(value, 10)
+            if (Number.isFinite(n) && n >= 0) currentFile.size = n
+          }
+          i = nextIndex
+          continue
+        }
+      } else if (currentFile) {
+        const match = trimmed.match(/^([A-Za-z0-9_-]+):\s*(.*)$/)
+        if (match) {
+          const [, key, rest] = match
+          const { value, nextIndex } = readYamlScalar(lines, i, indent, rest)
+          if (key === 'url' || key === 'path') currentFile.url = value.replace(/\s+/g, '')
+          else if (key === 'sha512') currentFile.sha512 = value.replace(/\s+/g, '')
+          else if (key === 'size') {
+            const n = Number.parseInt(value, 10)
+            if (Number.isFinite(n) && n >= 0) currentFile.size = n
+          }
+          i = nextIndex
+          continue
+        }
+      }
+    }
+
+    i += 1
+  }
+
+  const primary = files[0]
+  return {
+    version,
+    url: primary?.url ?? topPath,
+    sha512: primary?.sha512 ?? topSha512,
+    size: primary?.size ?? topSize
+  }
+}
+
+async function readWindowsExeVersion(exePath: string, deps: AdapterDeps): Promise<string | null> {
+  if (deps.platform !== 'win32') return null
+  if (!(await fileExists(exePath))) return null
+  for (const field of ['FileVersion', 'ProductVersion'] as const) {
+    try {
+      const res = await deps.execFile(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-Item -LiteralPath $env:ORCA_VERSION_EXE).VersionInfo.${field}`
+        ],
+        {
+          env: { ...deps.env, ORCA_VERSION_EXE: exePath },
+          timeoutMs: 6000
+        }
+      )
+      if (res.exitCode === 0 && res.stdout.trim()) {
+        const ver = normalizeVersionString(res.stdout)
+        if (ver) return ver
+      }
+    } catch {
+      // Try next version property.
+    }
+  }
+  return null
+}
+
+async function readJsonVersion(filePath: string): Promise<string | null> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as { version?: string }
+    if (parsed?.version) {
+      return normalizeVersionString(parsed.version)
+    }
+  } catch {
+    // Metadata file optional.
+  }
+  return null
+}
+
+async function scanCodexDesktop(deps: AdapterDeps): Promise<ScanOutcome> {
+  if (deps.platform === 'win32') {
+    try {
+      const res = await deps.execFile(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1).InstallLocation"
+        ],
+        { env: deps.env, timeoutMs: 8000 }
+      )
+      const installLocation = res.exitCode === 0 ? res.stdout.trim().split(/\r?\n/)[0]?.trim() : ''
+      if (installLocation) {
+        const codexCliExe = path.join(installLocation, 'app', 'resources', 'codex.exe')
+        const codexGuiExe = path.join(installLocation, 'app', 'Codex.exe')
+        const chatGptGuiExe = path.join(installLocation, 'app', 'ChatGPT.exe')
+
+        let version: string | null = null
+        if (await fileExists(codexCliExe)) {
+          const vRes = await readBinaryVersion(codexCliExe, deps)
+          version = vRes.version
+        }
+
+        let appExePath: string | null = null
+        for (const candidate of [codexGuiExe, chatGptGuiExe, codexCliExe]) {
+          if (await fileExists(candidate)) {
+            appExePath = candidate
+            break
+          }
+        }
+        if (!version && appExePath) {
+          version = await readWindowsExeVersion(appExePath, deps)
+        }
+
+        return {
+          installed: true,
+          installedVersion: version,
+          installedPath: appExePath ?? installLocation
+        }
+      }
+    } catch {
+      // Fall through to non-MSIX fallback locations.
+    }
+
+    const localAppData = deps.env.LOCALAPPDATA ?? path.join(deps.homeDir, 'AppData', 'Local')
+    const codexPlusDir = path.join(localAppData, 'Programs', 'Codex++')
+    if (await fileExists(codexPlusDir)) {
+      const guiCandidate = path.join(codexPlusDir, 'Codex++.exe')
+      const altGuiCandidate = path.join(codexPlusDir, 'Codex.exe')
+      const cliCandidate = path.join(codexPlusDir, 'resources', 'codex.exe')
+      const appPath = (await fileExists(guiCandidate))
+        ? guiCandidate
+        : (await fileExists(altGuiCandidate))
+          ? altGuiCandidate
+          : codexPlusDir
+
+      let version = await readJsonVersion(path.join(codexPlusDir, 'resources', 'app', 'package.json'))
+      if (!version && (await fileExists(cliCandidate))) {
+        version = (await readBinaryVersion(cliCandidate, deps)).version
+      }
+      if (!version && appPath.toLowerCase().endsWith('.exe')) {
+        version = await readWindowsExeVersion(appPath, deps)
+      }
+      return {
+        installed: true,
+        installedVersion: version,
+        installedPath: appPath
+      }
+    }
+
+    const appServerExe = path.join(deps.homeDir, '.codex', 'plugins', '.plugin-appserver', 'codex.exe')
+    if (await fileExists(appServerExe)) {
+      const vRes = await readBinaryVersion(appServerExe, deps)
+      return {
+        installed: true,
+        installedVersion: vRes.version,
+        installedPath: appServerExe
+      }
+    }
+    return { installed: false, installedVersion: null, installedPath: null }
+  }
+
+  const unixAppServer = path.join(deps.homeDir, '.codex', 'plugins', '.plugin-appserver', 'codex')
+  if (await fileExists(unixAppServer)) {
+    const vRes = await readBinaryVersion(unixAppServer, deps)
+    return {
+      installed: true,
+      installedVersion: vRes.version,
+      installedPath: unixAppServer
+    }
+  }
+  return { installed: false, installedVersion: null, installedPath: null }
+}
+
 async function scanDesktopEntry(entry: CliCatalogEntry, deps: AdapterDeps): Promise<ScanOutcome> {
+  if (entry.id === 'codex-desktop') {
+    return scanCodexDesktop(deps)
+  }
   if (!entry.desktopLocation) {
     return { installed: false, installedVersion: null, installedPath: null }
   }
@@ -837,61 +1218,90 @@ async function scanDesktopEntry(entry: CliCatalogEntry, deps: AdapterDeps): Prom
     return { installed: false, installedVersion: null, installedPath: null }
   }
 
-  let version: string | null = null
-  for (const rel of [
-    ['resources', 'app', 'package.json'],
-    ['package.json']
-  ]) {
-    try {
-      const raw = await fs.readFile(path.join(dirPath, ...rel), 'utf8')
-      const parsed = JSON.parse(raw) as { version?: string }
-      if (parsed?.version) {
-        version = normalizeVersionString(parsed.version)
+  if (entry.id === 'cursor') {
+    const exePath = path.join(dirPath, 'Cursor.exe')
+    const hasExe = await fileExists(exePath)
+    const version =
+      (await readJsonVersion(path.join(dirPath, 'resources', 'app', 'product.json'))) ??
+      (await readJsonVersion(path.join(dirPath, 'resources', 'app', 'package.json'))) ??
+      (await readJsonVersion(path.join(dirPath, 'package.json'))) ??
+      (hasExe ? await readWindowsExeVersion(exePath, deps) : null)
+
+    return {
+      installed: true,
+      installedVersion: version,
+      installedPath: hasExe ? exePath : dirPath
+    }
+  }
+
+  if (entry.id === 'antigravity' || entry.id === 'dsh') {
+    const candidateExes =
+      entry.id === 'antigravity' ? ['Antigravity.exe'] : ['DeepSeek Harness.exe', 'dsh.exe']
+    let exePath: string | null = null
+    for (const exeName of candidateExes) {
+      const candidate = path.join(dirPath, exeName)
+      if (await fileExists(candidate)) {
+        exePath = candidate
         break
       }
-    } catch {
-      // Try next metadata file.
+    }
+
+    // Never read Electron's top-level `version` text file (contains Electron 44.x, not app version).
+    const version =
+      (await readJsonVersion(path.join(dirPath, 'resources', 'app', 'package.json'))) ??
+      (await readJsonVersion(path.join(dirPath, 'package.json'))) ??
+      (exePath ? await readWindowsExeVersion(exePath, deps) : null)
+
+    return {
+      installed: true,
+      installedVersion: version,
+      installedPath: exePath ?? dirPath
     }
   }
 
-  if (!version) {
-    try {
-      const rawVer = await fs.readFile(path.join(dirPath, 'version'), 'utf8')
-      version = normalizeVersionString(rawVer)
-    } catch {
-      // Plain text version file optional.
+  // orca-opencode and any generic desktop runtime
+  let version =
+    (await readJsonVersion(path.join(dirPath, 'resources', 'app', 'package.json'))) ??
+    (await readJsonVersion(path.join(dirPath, 'package.json')))
+
+  let semverDirs: string[] = []
+  try {
+    const subEntries = await fs.readdir(dirPath, { withFileTypes: true })
+    semverDirs = subEntries
+      .filter((d) => d.isDirectory() && SEMVER_DIR_RE.test(d.name))
+      .map((d) => d.name)
+      .sort((a, b) => compareVersions(b, a))
+    if (!version && semverDirs.length > 0) {
+      version = normalizeVersionString(semverDirs[0])
+    }
+  } catch {
+    // Ignore directory listing errors.
+  }
+
+  const exeName = deps.platform === 'win32' ? `${entry.binaryNames[0]}.exe` : entry.binaryNames[0]
+  let installedBin: string | null = null
+  if (semverDirs.length > 0) {
+    const versionedBin = path.join(dirPath, semverDirs[0], exeName)
+    if (await fileExists(versionedBin)) {
+      installedBin = versionedBin
+    }
+  }
+  if (!installedBin) {
+    const directBin = path.join(dirPath, exeName)
+    if (await fileExists(directBin)) {
+      installedBin = directBin
     }
   }
 
-  if (!version) {
-    try {
-      const subEntries = await fs.readdir(dirPath, { withFileTypes: true })
-      const semverDirs = subEntries
-        .filter((d) => d.isDirectory() && SEMVER_DIR_RE.test(d.name))
-        .map((d) => d.name)
-        .sort((a, b) => compareVersions(b, a))
-      if (semverDirs.length > 0) {
-        version = normalizeVersionString(semverDirs[0])
-      }
-    } catch {
-      // Ignore directory listing errors.
-    }
-  }
-
-  // Only probe CLI-only managed runtimes (never launch Electron GUI executables with --version).
-  if (!version && entry.id === 'orca-opencode') {
-    const exeName = deps.platform === 'win32' ? `${entry.binaryNames[0]}.exe` : entry.binaryNames[0]
-    const candidateBin = path.join(dirPath, exeName)
-    if (await fileExists(candidateBin)) {
-      const vRes = await readBinaryVersion(candidateBin, deps)
-      version = vRes.version
-    }
+  if (!version && installedBin) {
+    const vRes = await readBinaryVersion(installedBin, deps)
+    version = vRes.version
   }
 
   return {
     installed: true,
     installedVersion: version,
-    installedPath: dirPath
+    installedPath: installedBin ?? dirPath
   }
 }
 
@@ -1028,6 +1438,7 @@ interface GithubReleaseAsset {
 
 interface GithubReleasePayload {
   tag_name?: string
+  html_url?: string
   assets?: GithubReleaseAsset[]
 }
 
@@ -1110,12 +1521,180 @@ async function fetchGithubRelease(
   )
 }
 
+function getCursorPlatformToken(platform: NodeJS.Platform, arch: string): string {
+  if (platform === 'win32') {
+    return arch === 'arm64' ? 'win32-arm64-user' : 'win32-x64-user'
+  }
+  if (platform === 'darwin') {
+    return arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64'
+  }
+  return arch === 'arm64' ? 'linux-arm64' : 'linux-x64'
+}
+
+function resolveDesktopAppDir(
+  entry: CliCatalogEntry,
+  deps: AdapterDeps,
+  installedPath?: string | null
+): string | null {
+  if (installedPath) {
+    return installedPath.toLowerCase().endsWith('.exe')
+      ? path.dirname(installedPath)
+      : installedPath
+  }
+  if (!entry.desktopLocation) return null
+  const baseEnv = deps.env[entry.desktopLocation.envVar]
+  if (!baseEnv) return null
+  return path.join(baseEnv, ...entry.desktopLocation.subPath)
+}
+
+export async function checkDesktopUpdate(
+  entry: CliCatalogEntry,
+  proxy: EffectiveProxyResolution,
+  deps: AdapterDeps,
+  options: { installedVersion?: string | null; installedPath?: string | null } = {}
+): Promise<CheckUpdateOutcome> {
+  const childEnv = buildChildEnv(deps.env, proxy)
+  const feedKind = entry.supportsDesktopFeed
+
+  if (feedKind === 'in-app-only') {
+    return {
+      latestVersion: null,
+      downloadUrl: null,
+      releasePageUrl: entry.releasePageUrl ?? null,
+      updateCheckNote: 'Managed by in-app updater (no public unauthenticated feed).'
+    }
+  }
+
+  if (feedKind === 'cursor-api') {
+    const installedVer = options.installedVersion || '0.0.0'
+    const platformToken = getCursorPlatformToken(deps.platform, deps.arch)
+    const apiUrl = `https://api2.cursor.sh/updates/api/update/${platformToken}/cursor/${encodeURIComponent(installedVer)}/stable`
+    const res = await deps.fetch(apiUrl, {
+      proxyUrl: proxy.proxyUrl,
+      env: childEnv,
+      timeoutMs: 12_000
+    })
+    const releasePageUrl = entry.releasePageUrl ?? 'https://cursor.com/downloads'
+    if (res.status === 204) {
+      return {
+        latestVersion: options.installedVersion ?? null,
+        downloadUrl: null,
+        releasePageUrl,
+        updateCheckNote: null
+      }
+    }
+    if (!res.ok) {
+      throw new PluginActionError(
+        'action_failed',
+        `Cursor update check failed (HTTP ${res.status})`
+      )
+    }
+    const payload = (await res.json()) as {
+      version?: string
+      url?: string
+      productVersion?: string
+    }
+    const latestVersion =
+      normalizeVersionString(payload.productVersion ?? payload.version ?? null) ??
+      options.installedVersion ??
+      null
+    const downloadUrl = payload.url ? validateHttpsInstallerUrl(payload.url) : null
+    return {
+      latestVersion,
+      downloadUrl,
+      releasePageUrl,
+      updateCheckNote: null
+    }
+  }
+
+  if (feedKind === 'electron-yml') {
+    const appDir = resolveDesktopAppDir(entry, deps, options.installedPath)
+    const appUpdatePath = appDir ? path.join(appDir, 'resources', 'app-update.yml') : null
+    if (!appUpdatePath || !(await fileExists(appUpdatePath))) {
+      return {
+        latestVersion: null,
+        downloadUrl: null,
+        releasePageUrl: entry.releasePageUrl ?? null,
+        updateCheckNote: 'Local app-update.yml not found (app not installed locally).'
+      }
+    }
+
+    const appUpdateRaw = await fs.readFile(appUpdatePath, 'utf8')
+    const appUpdate = parseAppUpdateYml(appUpdateRaw)
+    if (!appUpdate.url) {
+      throw new PluginActionError(
+        'action_failed',
+        'Local resources/app-update.yml is missing update feed url'
+      )
+    }
+    const baseFeedUrl = validateHttpsWebUrl(appUpdate.url).replace(/\/+$/, '')
+    const channel = appUpdate.channel.trim() || 'latest'
+    if (!SAFE_CHANNEL_RE.test(channel)) {
+      throw new PluginActionError('action_failed', `Invalid update channel in app-update.yml: ${channel}`)
+    }
+    const feedUrl = `${baseFeedUrl}/${encodeURIComponent(channel)}.yml`
+    const res = await deps.fetch(feedUrl, {
+      proxyUrl: proxy.proxyUrl,
+      env: childEnv,
+      timeoutMs: 12_000
+    })
+    if (!res.ok) {
+      throw new PluginActionError(
+        'action_failed',
+        `${entry.name} update feed failed (HTTP ${res.status})`
+      )
+    }
+
+    const feedText = await res.text()
+    const parsed = parseElectronUpdaterYml(feedText)
+    let downloadUrl: string | null = null
+    if (parsed.url) {
+      const resolvedUrl = new URL(parsed.url, `${baseFeedUrl}/`).toString()
+      downloadUrl = validateHttpsInstallerUrl(resolvedUrl)
+    }
+    return {
+      latestVersion: parsed.version,
+      downloadUrl,
+      releasePageUrl: entry.releasePageUrl ?? null,
+      expectedIntegrity: parsed.sha512 ? `sha512-${parsed.sha512}` : null,
+      totalBytes: parsed.size,
+      updateCheckNote: null
+    }
+  }
+
+  if (feedKind === 'github-release') {
+    const repo = entry.githubRepo ?? entry.packageOrRepo
+    const release = await fetchGithubRelease(repo, undefined, proxy, deps)
+    const latestVersion = normalizeVersionString(release.tag_name ?? null)
+    let releasePageUrl = entry.releasePageUrl ?? entry.homepage
+    if (release.html_url) {
+      try {
+        releasePageUrl = validateHttpsWebUrl(release.html_url)
+      } catch {
+        // Keep catalog releasePageUrl fallback.
+      }
+    }
+    return {
+      latestVersion,
+      downloadUrl: null,
+      releasePageUrl,
+      updateCheckNote: null
+    }
+  }
+
+  return { latestVersion: null }
+}
+
 export async function checkCliUpdate(
   entry: CliCatalogEntry,
   settings: ProxySettings,
   proxy: EffectiveProxyResolution,
-  deps: AdapterDeps
+  deps: AdapterDeps,
+  options: { installedVersion?: string | null; installedPath?: string | null } = {}
 ): Promise<CheckUpdateOutcome> {
+  if (entry.category === 'desktop') {
+    return checkDesktopUpdate(entry, proxy, deps, options)
+  }
   if (entry.readOnly) {
     return { latestVersion: null }
   }
@@ -1406,6 +1985,56 @@ export async function executeCliAction(
   deps: AdapterDeps
 ): Promise<ActionExecutionResult> {
   const { entry, action, settings, proxy, signal } = ctx
+  const childEnv = buildChildEnv(deps.env, proxy)
+
+  if (entry.category === 'desktop') {
+    if (action !== 'download-installer' && action !== 'resume') {
+      throw new PluginActionError(
+        'not_permitted',
+        entry.readOnlyReason ?? `${entry.name} is app-managed and read-only`
+      )
+    }
+    if (!ctx.downloadUrl) {
+      throw new PluginActionError(
+        'not_permitted',
+        `${entry.name} has no verified downloadable installer URL`
+      )
+    }
+
+    const url = validateHttpsInstallerUrl(ctx.downloadUrl)
+    const parsedPath = new URL(url).pathname.toLowerCase()
+    const ext = parsedPath.endsWith('.msi') ? '.msi' : '.exe'
+    const targetVer = ctx.version ?? 'latest'
+    const cacheId = `${entry.id}__installer__${targetVer}`
+    const targetFileName = `${entry.id}-${targetVer}-installer${ext}`
+
+    ctx.onPhase(`downloading ${targetFileName}`, 'downloading')
+    ctx.onLog(`Downloading verified ${entry.name} installer from ${url}`)
+
+    const dl = await deps.downloader.download({
+      id: cacheId,
+      cliId: entry.id,
+      url,
+      targetFileName,
+      proxyUrl: proxy.proxyUrl,
+      env: childEnv,
+      expectedSha256: ctx.expectedSha256 ?? null,
+      expectedIntegrity: ctx.expectedIntegrity ?? null,
+      maxRetries: settings.maxRetries,
+      timeoutSec: settings.timeoutSec,
+      signal,
+      onProgress: ctx.onProgress,
+      onLog: ctx.onLog
+    })
+
+    return {
+      installedVersion: null,
+      installedPath: null,
+      downloadedInstallerPath: dl.filePath,
+      resumable: true
+    }
+  }
+
   if (entry.readOnly) {
     throw new PluginActionError(
       'not_permitted',
@@ -1413,7 +2042,6 @@ export async function executeCliAction(
     )
   }
 
-  const childEnv = buildChildEnv(deps.env, proxy)
   const npmCmd = deps.platform === 'win32' ? 'npm.cmd' : 'npm'
   const uvCmd = deps.platform === 'win32' ? 'uv.exe' : 'uv'
 
