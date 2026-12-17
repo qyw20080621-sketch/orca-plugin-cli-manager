@@ -240,7 +240,7 @@ test('Tab 1 groups installed CLIs, filters by search/category, and runs in-place
   await view.unmount()
 })
 
-test('Tab 2 Catalog filters, toggles all 24 CLIs, and opens in-place install drawer with version, channel, commands, and live job progress', async () => {
+test('Tab 2 Catalog filters, hides desktop entries even when Show all is toggled, and opens in-place install drawer with version, channel, commands, and live job progress', async () => {
   const state = createRichFixtureState({ jobs: [] })
   const previewCalls: unknown[] = []
   const startCalls: unknown[] = []
@@ -311,9 +311,14 @@ test('Tab 2 Catalog filters, toggles all 24 CLIs, and opens in-place install dra
   })
   assert.ok(view.find({ testId: 'job-box-codex' }))
 
-  // Toggle Show all 24 CLIs to inspect grok channel selector
+  // Toggle Show all installable CLIs to inspect grok channel selector; desktop entries stay hidden
   await view.toggle({ testId: 'catalog-show-all' })
   assert.ok(view.find({ type: 'Card', label: 'Grok Build CLI' }))
+  assert.equal(view.find({ type: 'Card', label: 'Codex Desktop (MSIX)' }), null)
+  assert.equal(view.find({ type: 'Card', label: 'Cursor' }), null)
+  assert.equal(view.find({ type: 'Card', label: 'Antigravity' }), null)
+  assert.equal(view.find({ type: 'Card', label: 'DeepSeek Harness' }), null)
+  assert.equal(view.find({ type: 'Card', label: 'Orca Built-in OpenCode' }), null)
   await view.press({ testId: 'install-toggle-grok' })
   await view.select({ testId: 'install-channel-grok' }, 'alpha')
   await view.press({ testId: 'start-install-grok' })
@@ -818,6 +823,131 @@ test('desktop partial installer resumes and Cache tab offers Run Installer short
   await view.press({ testId: 'cache-launch-cursor-3.35.4-installer.exe' })
   assert.deepEqual(launchInstallerCalls, [{ cliId: 'cursor' }])
   assert.ok(view.find({ text: `Launched installer: ${installerPath}` }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('UI security & state hygiene: blocks unsafe external URLs, handles openExternal failure, clears launch feedback, prevents duplicate desktop cards, and clears stale Run Installer on cache delete', async () => {
+  const installerPath = 'C:\\Users\\Admin\\.orca\\cli-manager\\cache\\cursor-3.35.4-installer.exe'
+  const base = createRichFixtureState()
+  let state: CliManagerState = {
+    ...base,
+    items: base.items.map((item) => {
+      if (item.id === 'cursor') {
+        return {
+          ...item,
+          downloadedInstallerPath: installerPath,
+          releasePageUrl: 'javascript:alert(1)'
+        }
+      }
+      if (item.id === 'codex-desktop') {
+        return {
+          ...item,
+          installed: false,
+          installedVersion: null,
+          installedPath: null,
+          status: 'not-installed'
+        }
+      }
+      return item
+    }),
+    cache: [
+      ...base.cache,
+      {
+        id: 'cursor-3.35.4-installer.exe',
+        cliId: 'cursor',
+        fileName: 'cursor-3.35.4-installer.exe',
+        path: installerPath,
+        bytes: 120_000_000,
+        totalBytes: 120_000_000,
+        kind: 'verified',
+        modifiedAt: 1765770600000
+      }
+    ]
+  }
+
+  let openExternalBlocked = false
+  const host = mockHost({
+    requests: {
+      'cli.getState': () => state,
+      'cli.scanInstalled': () => state,
+      'cli.launchInstaller': () => ({ launched: true, installerPath }),
+      'cli.launchDesktopApp': () => {
+        throw hostError('action_failed', 'Executable missing')
+      },
+      'cli.clearCache': (input) => {
+        const ids = new Set(input?.ids ?? [])
+        const removed = state.cache.filter((c) => ids.has(c.id))
+        state = {
+          ...state,
+          cache: state.cache.filter((c) => !ids.has(c.id))
+        }
+        return {
+          removedCount: removed.length,
+          freedBytes: removed.reduce((sum, c) => sum + c.bytes, 0),
+          cache: state.cache
+        }
+      }
+    },
+    results: {
+      'shell.openExternal': () => {
+        if (openExternalBlocked) return { opened: false }
+        return { opened: true }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+
+  // 1) Cursor promoted into Updates available and NOT duplicated in App-managed
+  assert.equal(view.findAll({ type: 'Card', label: 'Cursor' }).length, 1)
+  assert.equal(view.find({ testId: 'uninstall-cursor' }), null)
+
+  // 2) Launch installer shows success feedback, then unsafe javascript: release URL is blocked before shell.openExternal and replaces feedback with error
+  await view.press({ testId: 'launch-installer-cursor' })
+  assert.ok(view.find({ text: `Launched installer: ${installerPath}` }))
+
+  await view.press({ testId: 'open-release-cursor' })
+  assert.equal(host.callsOf('shell.openExternal').length, 0)
+  assert.equal(view.find({ text: `Launched installer: ${installerPath}` }), null)
+  assert.ok(view.find({ text: /Unable to open external release link\./ }))
+
+  // 3) Scan clears card errors/feedback cleanly
+  await view.press({ testId: 'scan-btn' })
+  assert.equal(view.find({ text: /Unable to open external release link\./ }), null)
+
+  // 4) Switch to Catalog tab: not-installed codex-desktop MUST NOT be offered in Catalog
+  await view.select({ testId: 'main-tabs' }, 'catalog')
+  assert.equal(view.find({ type: 'Card', label: 'Codex Desktop (MSIX)' }), null)
+  await view.toggle({ testId: 'catalog-show-all' })
+  assert.equal(view.find({ type: 'Card', label: 'Codex Desktop (MSIX)' }), null)
+
+  // 5) Delete cached cursor installer in Proxy & Cache tab -> immediately clears Run Installer on Tab 1
+  await view.select({ testId: 'main-tabs' }, 'proxy')
+  await view.press({ testId: 'cache-delete-cursor-3.35.4-installer.exe' })
+  await view.select({ testId: 'main-tabs' }, 'updates')
+  assert.equal(view.find({ testId: 'launch-installer-cursor' }), null)
+  assert.ok(view.find({ testId: 'download-installer-cursor' }))
+
+  // 6) openExternal returning { opened: false } without reason surfaces error gracefully
+  openExternalBlocked = true
+  state = {
+    ...state,
+    items: state.items.map((item) =>
+      item.id === 'cursor' ? { ...item, releasePageUrl: 'https://cursor.com/downloads' } : item
+    )
+  }
+  await view.press({ testId: 'scan-btn' })
+  await view.press({ testId: 'open-release-cursor' })
+  assert.equal(host.callsOf('shell.openExternal').length, 1)
+  assert.ok(view.find({ text: /Unable to open external release link\./ }))
+
+  // 7) Subsequent launch failure clears previous error and shows new error
+  await view.press({ testId: 'launch-app-cursor' })
+  assert.ok(view.find({ text: /Executable missing/ }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

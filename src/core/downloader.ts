@@ -8,6 +8,7 @@ import { clearInterval, clearTimeout, setInterval, setTimeout } from 'node:timer
 import type { CacheEntryInfo } from '../protocol.ts'
 import { PluginActionError } from './json.ts'
 import { redactProxySecretsInText } from './proxy.ts'
+import { isLoopbackOnlyHost, parseSafePublicHttpsUrl } from './url.ts'
 
 const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/
 const CONTROL_OR_WS_RE = /[\u0000-\u0020\u007f]/
@@ -86,6 +87,8 @@ export interface DownloaderDeps {
   platform?: NodeJS.Platform
   pollIntervalMs?: number
   retryBaseDelayMs?: number
+  /** Test-only override to permit local loopback http://127.0.0.1 range servers. */
+  allowLocalHttp?: boolean
   runCurl?: (
     args: readonly string[],
     options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal }
@@ -117,20 +120,40 @@ export function resolveContainedPath(baseDir: string, fileName: string): string 
   return resolvedTarget
 }
 
-export function validateDownloadUrl(rawUrl: string): string {
+export function validateDownloadUrl(
+  rawUrl: string,
+  options: { allowLocalHttp?: boolean } = {}
+): string {
   if (!rawUrl || typeof rawUrl !== 'string' || CONTROL_OR_WS_RE.test(rawUrl.trim())) {
     throw new PluginActionError('invalid_params', 'Invalid download URL')
   }
+  const trimmed = rawUrl.trim()
+  const safeHttps = parseSafePublicHttpsUrl(trimmed)
+  if (safeHttps) {
+    return safeHttps.toString()
+  }
+
   let parsed: URL
   try {
-    parsed = new URL(rawUrl.trim())
+    parsed = new URL(trimmed)
   } catch {
     throw new PluginActionError('invalid_params', `Invalid download URL: ${rawUrl}`)
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new PluginActionError('invalid_params', `Unsupported download protocol: ${parsed.protocol}`)
+
+  if (
+    options.allowLocalHttp &&
+    (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    !parsed.username &&
+    !parsed.password &&
+    isLoopbackOnlyHost(parsed.hostname)
+  ) {
+    return parsed.toString()
   }
-  return parsed.toString()
+
+  if (parsed.protocol !== 'https:') {
+    throw new PluginActionError('invalid_params', `Unsupported or insecure download protocol: ${parsed.protocol}`)
+  }
+  throw new PluginActionError('invalid_params', `Untrusted download host or URL: ${rawUrl}`)
 }
 
 /** Parses final HTTP response headers from `curl -L -I` or `curl -L -D -`. */
@@ -335,6 +358,7 @@ export class ResumableDownloader {
   private readonly platform: NodeJS.Platform
   private readonly pollIntervalMs: number
   private readonly retryBaseDelayMs: number
+  private readonly allowLocalHttp: boolean
   private readonly runCurl: (
     args: readonly string[],
     options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal }
@@ -348,6 +372,7 @@ export class ResumableDownloader {
     this.curlBinary = deps.curlBinary ?? (this.platform === 'win32' ? 'curl.exe' : 'curl')
     this.pollIntervalMs = deps.pollIntervalMs ?? 300
     this.retryBaseDelayMs = deps.retryBaseDelayMs ?? 1000
+    this.allowLocalHttp = Boolean(deps.allowLocalHttp)
     this.runCurl =
       deps.runCurl ?? ((args, options) => defaultRunCurl(this.curlBinary, args, options))
   }
@@ -384,11 +409,17 @@ export class ResumableDownloader {
     return proxyUrl ? ['--proxy', proxyUrl] : ['--noproxy', '*']
   }
 
+  private buildProtoArgs(): string[] {
+    const protos = this.allowLocalHttp ? '=http,https' : '=https'
+    return ['--proto', protos, '--proto-redir', protos]
+  }
+
   async inspectRemote(
     url: string,
     options: { proxyUrl?: string | null; env?: NodeJS.ProcessEnv; signal?: AbortSignal }
   ): Promise<RemoteHeadInfo> {
     const proxyArgs = this.buildProxyArgs(options.proxyUrl)
+    const protoArgs = this.buildProtoArgs()
     const headArgs = [
       '--head',
       '--location',
@@ -398,6 +429,7 @@ export class ResumableDownloader {
       '15',
       '--max-time',
       '30',
+      ...protoArgs,
       ...proxyArgs,
       '--',
       url
@@ -429,6 +461,7 @@ export class ResumableDownloader {
       '15',
       '--max-time',
       '30',
+      ...protoArgs,
       ...proxyArgs,
       '--',
       url
@@ -444,7 +477,7 @@ export class ResumableDownloader {
   }
 
   async download(request: DownloadRequest): Promise<DownloadResult> {
-    const url = validateDownloadUrl(request.url)
+    const url = validateDownloadUrl(request.url, { allowLocalHttp: this.allowLocalHttp })
     await this.ensureCacheDir()
 
     const paths = this.getPaths(request.id, request.targetFileName)
@@ -527,6 +560,7 @@ export class ResumableDownloader {
           '15',
           '--max-time',
           String(timeoutSec),
+          ...this.buildProtoArgs(),
           ...this.buildProxyArgs(request.proxyUrl),
           '--output',
           paths.partPath,

@@ -32,9 +32,12 @@ export function CatalogTab({ state, locale }: CatalogTabProps) {
   const category = read(catalogCategory)
   const showAll = read(catalogShowAll)
 
+  const installableItems = state.items.filter(
+    (item) => item.category !== 'desktop' && !item.readOnly
+  )
   const baseItems = showAll
-    ? state.items
-    : state.items.filter((item) => !item.installed && !item.readOnly)
+    ? installableItems
+    : installableItems.filter((item) => !item.installed)
 
   const filteredItems = baseItems.filter(
     (item) => (category === 'all' || item.category === category) && matchesSearch(item, query)
@@ -79,7 +82,7 @@ export function CatalogTab({ state, locale }: CatalogTabProps) {
 
         <Switch
           key="catalog-show-all"
-          label={t.showAll24}
+          label={t.showAllInstallable(installableItems.length)}
           checked={showAll}
           onChange={(checked) => set(catalogShowAll, checked)}
         />

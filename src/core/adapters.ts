@@ -15,6 +15,7 @@ import {
   resolveNpmRegistry,
   resolvePypiIndex
 } from './proxy.ts'
+import { parseSafePublicHttpsUrl } from './url.ts'
 
 const execFileAsync = promisify(nodeExecFile)
 
@@ -59,6 +60,7 @@ export interface ScanOutcome {
   installed: boolean
   installedVersion: string | null
   installedPath: string | null
+  launchAumid?: string | null
 }
 
 export interface CheckUpdateOutcome {
@@ -292,8 +294,10 @@ export function createCurlFetch(
   const statusMarker = '\n__ORCA_HTTP_STATUS__:'
 
   return async (url, options = {}) => {
+    const safeUrl = validateHttpsWebUrl(url)
     const timeoutSec = Math.max(2, Math.ceil((options.timeoutMs ?? 15_000) / 1000))
     const proxyArgs = options.proxyUrl ? ['--proxy', options.proxyUrl] : ['--noproxy', '*']
+    const protoArgs = ['--proto', '=https', '--proto-redir', '=https']
     const headerArgs: string[] = []
     if (options.headers) {
       for (const [k, v] of Object.entries(options.headers)) {
@@ -315,10 +319,11 @@ export function createCurlFetch(
         '10',
         '--max-time',
         String(timeoutSec),
+        ...protoArgs,
         ...proxyArgs,
         ...headerArgs,
         '--',
-        url
+        safeUrl
       ]
       const res = await execFile(curlBin, args, {
         env: options.env,
@@ -351,10 +356,11 @@ export function createCurlFetch(
       '10',
       '--max-time',
       String(timeoutSec),
+      ...protoArgs,
       ...proxyArgs,
       ...headerArgs,
       '--',
-      url
+      safeUrl
     ]
     const res = await execFile(curlBin, args, {
       env: options.env,
@@ -858,19 +864,15 @@ async function scanUvEntry(
 }
 
 const SAFE_CHANNEL_RE = /^[A-Za-z0-9._-]+$/
+const BLOCK_SCALAR_HEADER_RE = /^[>|][+-]?\d*$/
+const APPX_PFN_RE = /^OpenAI\.Codex_[a-z0-9]{13}$/i
+const APPX_FOLDER_PFN_RE = /^(OpenAI\.Codex)_[0-9.]+_[A-Za-z0-9]+_[^_]*_([a-z0-9]{13})$/i
+const APPX_APP_ID_RE = /^[A-Za-z0-9._-]+$/
 
 export function validateHttpsWebUrl(rawUrl: string): string {
-  if (!rawUrl || typeof rawUrl !== 'string' || /[\u0000-\u0020\u007f]/.test(rawUrl.trim())) {
-    throw new PluginActionError('action_failed', 'Invalid HTTPS URL')
-  }
-  let parsed: URL
-  try {
-    parsed = new URL(rawUrl.trim())
-  } catch {
-    throw new PluginActionError('action_failed', `Invalid HTTPS URL: ${rawUrl}`)
-  }
-  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
-    throw new PluginActionError('action_failed', `Untrusted or non-HTTPS URL: ${rawUrl}`)
+  const parsed = parseSafePublicHttpsUrl(rawUrl)
+  if (!parsed) {
+    throw new PluginActionError('action_failed', `Untrusted or non-HTTPS URL: ${String(rawUrl)}`)
   }
   return parsed.toString()
 }
@@ -890,13 +892,45 @@ export function validateHttpsInstallerUrl(rawUrl: string): string {
 
 function unquoteYamlScalar(raw: string): string {
   const trimmed = raw.trim()
-  if (
-    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) ||
-    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
-  ) {
-    return trimmed.slice(1, -1).trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith("'") && trimmed.length >= 2) {
+    // Parse single-quoted YAML scalar ('' escapes a literal ')
+    let endIdx = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          i += 1
+          continue
+        }
+        endIdx = i
+        break
+      }
+    }
+    if (endIdx > 0) {
+      return trimmed.slice(1, endIdx).replace(/''/g, "'").trim()
+    }
   }
-  return trimmed
+  if (trimmed.startsWith('"') && trimmed.length >= 2) {
+    let endIdx = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === '\\') {
+        i += 1
+        continue
+      }
+      if (trimmed[i] === '"') {
+        endIdx = i
+        break
+      }
+    }
+    if (endIdx > 0) {
+      return trimmed
+        .slice(1, endIdx)
+        .replace(/\\(["\\])/g, '$1')
+        .trim()
+    }
+  }
+  // Strip inline YAML comment preceded by whitespace on unquoted scalar
+  return trimmed.replace(/\s+#.*$/, '').trim()
 }
 
 function readYamlScalar(
@@ -906,13 +940,14 @@ function readYamlScalar(
   inlineRaw: string
 ): { value: string; nextIndex: number } {
   const inline = inlineRaw.trim()
-  if (inline === '>-' || inline === '>' || inline === '|-' || inline === '|') {
+  const blockHeader = inline.replace(/\s+#.*$/, '').trim()
+  if (BLOCK_SCALAR_HEADER_RE.test(blockHeader)) {
     const parts: string[] = []
     let idx = startIndex + 1
     while (idx < lines.length) {
       const line = lines[idx]
       const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith('#')) {
+      if (!trimmed) {
         idx += 1
         continue
       }
@@ -929,7 +964,7 @@ function readYamlScalar(
 }
 
 export function parseAppUpdateYml(raw: string): { url: string | null; channel: string } {
-  const lines = raw.split(/\r?\n/)
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/)
   let url: string | null = null
   let channel = 'latest'
 
@@ -946,8 +981,8 @@ export function parseAppUpdateYml(raw: string): { url: string | null; channel: s
       if (match) {
         const [, key, rest] = match
         const { value, nextIndex } = readYamlScalar(lines, i, indent, rest)
-        if (key === 'url' && value) url = value
-        if (key === 'channel' && value) channel = value
+        if (key === 'url' && value) url = value.trim()
+        if (key === 'channel' && value) channel = value.trim()
         i = nextIndex
         continue
       }
@@ -966,7 +1001,7 @@ export interface ParsedElectronUpdaterYml {
 }
 
 export function parseElectronUpdaterYml(raw: string): ParsedElectronUpdaterYml {
-  const lines = raw.split(/\r?\n/)
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/)
   let version: string | null = null
   let topPath: string | null = null
   let topSha512: string | null = null
@@ -991,14 +1026,14 @@ export function parseElectronUpdaterYml(raw: string): ParsedElectronUpdaterYml {
       const match = trimmed.match(/^([A-Za-z0-9_-]+):\s*(.*)$/)
       if (match) {
         const [, key, rest] = match
-        if (key === 'files' && rest.trim() === '') {
+        if (key === 'files' && rest.replace(/\s+#.*$/, '').trim() === '') {
           inFiles = true
           i += 1
           continue
         }
         const { value, nextIndex } = readYamlScalar(lines, i, indent, rest)
         if (key === 'version') version = normalizeVersionString(value)
-        else if (key === 'path' || key === 'url') topPath = value.replace(/\s+/g, '')
+        else if (key === 'path' || key === 'url') topPath = value.trim()
         else if (key === 'sha512') topSha512 = value.replace(/\s+/g, '')
         else if (key === 'size') {
           const n = Number.parseInt(value, 10)
@@ -1012,16 +1047,16 @@ export function parseElectronUpdaterYml(raw: string): ParsedElectronUpdaterYml {
     }
 
     if (inFiles) {
-      if (trimmed.startsWith('- ')) {
+      if (trimmed === '-' || trimmed.startsWith('- ')) {
         currentFile = {}
         files.push(currentFile)
-        const afterDash = trimmed.slice(2).trim()
+        const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim()
         const dashIndent = indent + 2
         const match = afterDash.match(/^([A-Za-z0-9_-]+):\s*(.*)$/)
         if (match) {
           const [, key, rest] = match
           const { value, nextIndex } = readYamlScalar(lines, i, dashIndent, rest)
-          if (key === 'url' || key === 'path') currentFile.url = value.replace(/\s+/g, '')
+          if (key === 'url' || key === 'path') currentFile.url = value.trim()
           else if (key === 'sha512') currentFile.sha512 = value.replace(/\s+/g, '')
           else if (key === 'size') {
             const n = Number.parseInt(value, 10)
@@ -1035,7 +1070,7 @@ export function parseElectronUpdaterYml(raw: string): ParsedElectronUpdaterYml {
         if (match) {
           const [, key, rest] = match
           const { value, nextIndex } = readYamlScalar(lines, i, indent, rest)
-          if (key === 'url' || key === 'path') currentFile.url = value.replace(/\s+/g, '')
+          if (key === 'url' || key === 'path') currentFile.url = value.trim()
           else if (key === 'sha512') currentFile.sha512 = value.replace(/\s+/g, '')
           else if (key === 'size') {
             const n = Number.parseInt(value, 10)
@@ -1050,7 +1085,8 @@ export function parseElectronUpdaterYml(raw: string): ParsedElectronUpdaterYml {
     i += 1
   }
 
-  const primary = files[0]
+  const primary =
+    files.find((f) => f.url && /\.(exe|msi)(?:[?#].*)?$/i.test(f.url)) ?? files[0]
   return {
     version,
     url: primary?.url ?? topPath,
@@ -1101,6 +1137,30 @@ async function readJsonVersion(filePath: string): Promise<string | null> {
   return null
 }
 
+async function readAppxPrimaryAppId(installLocation: string): Promise<string> {
+  try {
+    const manifestRaw = await fs.readFile(path.join(installLocation, 'AppxManifest.xml'), 'utf8')
+    const appTags = [...manifestRaw.matchAll(/<Application\b([^>]*)>/gi)]
+    let fallbackId: string | null = null
+    for (const match of appTags) {
+      const attrs = match[1] ?? ''
+      const idMatch = attrs.match(/\bId\s*=\s*"([^"]+)"/i)
+      const exeMatch = attrs.match(/\bExecutable\s*=\s*"([^"]+)"/i)
+      const id = idMatch?.[1]?.trim() ?? ''
+      if (!id || !APPX_APP_ID_RE.test(id)) continue
+      if (!fallbackId) fallbackId = id
+      const exeLower = (exeMatch?.[1] ?? '').toLowerCase()
+      if (id === 'App' || exeLower.endsWith('chatgpt.exe') || exeLower.endsWith('codex.exe')) {
+        return id
+      }
+    }
+    if (fallbackId) return fallbackId
+  } catch {
+    // AppxManifest.xml may be missing in mock or non-MSIX environments.
+  }
+  return 'App'
+}
+
 async function scanCodexDesktop(deps: AdapterDeps): Promise<ScanOutcome> {
   if (deps.platform === 'win32') {
     try {
@@ -1110,12 +1170,26 @@ async function scanCodexDesktop(deps: AdapterDeps): Promise<ScanOutcome> {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1).InstallLocation"
+          "$p = Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1; if ($p) { \"$($p.InstallLocation)`t$($p.PackageFamilyName)\" }"
         ],
         { env: deps.env, timeoutMs: 8000 }
       )
-      const installLocation = res.exitCode === 0 ? res.stdout.trim().split(/\r?\n/)[0]?.trim() : ''
+      const firstLine = res.exitCode === 0 ? res.stdout.trim().split(/\r?\n/)[0] ?? '' : ''
+      const [rawLocation, rawPfnFromPs] = firstLine.split('\t')
+      const installLocation = rawLocation?.trim() ?? ''
       if (installLocation) {
+        let packageFamilyName = (rawPfnFromPs ?? '').trim()
+        if (!packageFamilyName) {
+          const folderMatch = path.basename(installLocation).match(APPX_FOLDER_PFN_RE)
+          if (folderMatch) {
+            packageFamilyName = `${folderMatch[1]}_${folderMatch[2]}`
+          }
+        }
+        const validatedPfn = APPX_PFN_RE.test(packageFamilyName) ? packageFamilyName : null
+        const launchAumid = validatedPfn
+          ? `${validatedPfn}!${await readAppxPrimaryAppId(installLocation)}`
+          : null
+
         const codexCliExe = path.join(installLocation, 'app', 'resources', 'codex.exe')
         const codexGuiExe = path.join(installLocation, 'app', 'Codex.exe')
         const chatGptGuiExe = path.join(installLocation, 'app', 'ChatGPT.exe')
@@ -1140,7 +1214,8 @@ async function scanCodexDesktop(deps: AdapterDeps): Promise<ScanOutcome> {
         return {
           installed: true,
           installedVersion: version,
-          installedPath: appExePath ?? installLocation
+          installedPath: appExePath ?? installLocation,
+          launchAumid
         }
       }
     } catch {
@@ -1169,7 +1244,8 @@ async function scanCodexDesktop(deps: AdapterDeps): Promise<ScanOutcome> {
       return {
         installed: true,
         installedVersion: version,
-        installedPath: appPath
+        installedPath: appPath,
+        launchAumid: null
       }
     }
 
@@ -1179,10 +1255,11 @@ async function scanCodexDesktop(deps: AdapterDeps): Promise<ScanOutcome> {
       return {
         installed: true,
         installedVersion: vRes.version,
-        installedPath: appServerExe
+        installedPath: appServerExe,
+        launchAumid: null
       }
     }
-    return { installed: false, installedVersion: null, installedPath: null }
+    return { installed: false, installedVersion: null, installedPath: null, launchAumid: null }
   }
 
   const unixAppServer = path.join(deps.homeDir, '.codex', 'plugins', '.plugin-appserver', 'codex')
@@ -1191,10 +1268,11 @@ async function scanCodexDesktop(deps: AdapterDeps): Promise<ScanOutcome> {
     return {
       installed: true,
       installedVersion: vRes.version,
-      installedPath: unixAppServer
+      installedPath: unixAppServer,
+      launchAumid: null
     }
   }
-  return { installed: false, installedVersion: null, installedPath: null }
+  return { installed: false, installedVersion: null, installedPath: null, launchAumid: null }
 }
 
 async function scanDesktopEntry(entry: CliCatalogEntry, deps: AdapterDeps): Promise<ScanOutcome> {

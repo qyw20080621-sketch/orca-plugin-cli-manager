@@ -1,4 +1,5 @@
 import { atom, env, plugin, read, set, shell, update, type PanelContext } from 'orca'
+import { parseSafePublicHttpsUrl } from '../core/url.ts'
 import type {
   CliActionKind,
   CliCategory,
@@ -230,6 +231,8 @@ export async function refreshState(signal?: AbortSignal): Promise<void> {
 export async function scanInstalled(): Promise<void> {
   set(headerBusy, true)
   set(headerError, null)
+  set(cardActionFeedbackByCli, {})
+  set(cardActionErrorByCli, {})
   try {
     const state = await plugin.request('cli.scanInstalled')
     applyManagerState(state)
@@ -245,6 +248,8 @@ export async function checkAllUpdates(): Promise<void> {
   set(headerError, null)
   set(checkSummaryNote, null)
   set(checkWarnings, [])
+  set(cardActionFeedbackByCli, {})
+  set(cardActionErrorByCli, {})
   try {
     const res = await plugin.request('cli.checkUpdates')
     applyManagerState(res.state)
@@ -407,15 +412,23 @@ export async function launchDesktopApp(cliId: string): Promise<boolean> {
 }
 
 export async function openExternalUrl(cliId: string, url: string): Promise<void> {
+  const safeUrl = parseSafePublicHttpsUrl(url)
+  if (!safeUrl) {
+    clearCardFeedbackAndError(cliId)
+    const t = getStrings(getEffectiveLocale())
+    update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: t.openExternalUnavailable }))
+    return
+  }
   try {
     // Call shell.openExternal before any state update or await so the user gesture remains active.
-    const res = await shell.openExternal(url)
+    const res = await shell.openExternal(safeUrl.toString())
     clearCardFeedbackAndError(cliId)
-    if (!res.opened && res.reason && res.reason !== 'cancelled') {
+    if (!res.opened && res.reason !== 'cancelled') {
       const t = getStrings(getEffectiveLocale())
       update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: t.openExternalUnavailable }))
     }
   } catch (err) {
+    clearCardFeedbackAndError(cliId)
     const msg = err instanceof Error ? err.message : String(err)
     update(cardActionErrorByCli, (prev) => ({ ...prev, [cliId]: msg }))
   }
@@ -615,15 +628,31 @@ function applyUpdatedCache(cache: CliManagerState['cache']): void {
       partialByCli.set(c.cliId, { bytes: c.bytes, totalBytes: c.totalBytes })
     }
   }
+  const clearedInstallerCliIds: string[] = []
   const items = current.items.map((item) => {
     const partial = partialByCli.get(item.id) ?? null
+    const stillHasInstaller =
+      item.downloadedInstallerPath !== null &&
+      cache.some(
+        (c) =>
+          c.cliId === item.id &&
+          c.kind === 'verified' &&
+          c.path === item.downloadedInstallerPath
+      )
+    if (item.downloadedInstallerPath && !stillHasInstaller) {
+      clearedInstallerCliIds.push(item.id)
+    }
     return {
       ...item,
       hasPartialDownload: partial !== null && partial.bytes > 0,
       partialBytes: partial?.bytes ?? 0,
-      totalBytes: partial?.totalBytes ?? null
+      totalBytes: partial?.totalBytes ?? null,
+      downloadedInstallerPath: stillHasInstaller ? item.downloadedInstallerPath : null
     }
   })
+  for (const cliId of clearedInstallerCliIds) {
+    clearCardFeedbackAndError(cliId)
+  }
   set(managerState, { ...current, items, cache })
 }
 

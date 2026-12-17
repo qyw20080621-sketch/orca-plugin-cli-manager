@@ -7,7 +7,8 @@ import { assert, describe, test } from 'orca/testing'
 import {
   DownloadCancelledError,
   parseCurlHeaders,
-  ResumableDownloader
+  ResumableDownloader,
+  validateDownloadUrl
 } from './downloader.ts'
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -118,7 +119,7 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
 
     try {
       await withTempDir(async (dir) => {
-        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 50, retryBaseDelayMs: 10 })
+        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 50, retryBaseDelayMs: 10, allowLocalHttp: true })
         const res = await dl.download({
           id: 'grok__stable__0.1.0',
           cliId: 'grok',
@@ -170,7 +171,7 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
 
     try {
       await withTempDir(async (dir) => {
-        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 50, retryBaseDelayMs: 10 })
+        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 50, retryBaseDelayMs: 10, allowLocalHttp: true })
 
         // 1) Matching ETag resume
         const partBytes = 4000
@@ -270,7 +271,7 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
 
     try {
       await withTempDir(async (dir) => {
-        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 40, retryBaseDelayMs: 20 })
+        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 40, retryBaseDelayMs: 20, allowLocalHttp: true })
         const res = await dl.download({
           id: 'codex__tarball',
           cliId: 'codex',
@@ -328,7 +329,7 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
 
     try {
       await withTempDir(async (dir) => {
-        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 30, retryBaseDelayMs: 10 })
+        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 30, retryBaseDelayMs: 10, allowLocalHttp: true })
         const ac = new AbortController()
         let cancelled = false
 
@@ -393,7 +394,7 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
 
     try {
       await withTempDir(async (dir) => {
-        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 30, retryBaseDelayMs: 10 })
+        const dl = new ResumableDownloader({ cacheDir: dir, pollIntervalMs: 30, retryBaseDelayMs: 10, allowLocalHttp: true })
         await assert.rejects(
           dl.download({
             id: 'bad_sha',
@@ -427,5 +428,77 @@ describe('ResumableDownloader (real curl + local HTTP Range server)', () => {
     } finally {
       await srv.close()
     }
+  })
+
+  test('enforces strict HTTPS public hosts by default and passes curl --proto =https --proto-redir =https', async () => {
+    for (const bad of [
+      'http://downloads.cursor.com/setup.exe',
+      'http://127.0.0.1:8080/setup.exe',
+      'file:///C:/Windows/System32/calc.exe',
+      'javascript:alert(1)',
+      'https://127.0.0.1/setup.exe',
+      'https://localhost/setup.exe',
+      'https://localhost./setup.exe',
+      'https://[::1]/setup.exe',
+      'https://[::ffff:127.0.0.1]/setup.exe',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.5/setup.exe',
+      'https://192.168.1.10/setup.exe',
+      'https://172.16.0.1/setup.exe',
+      'https://metadata/setup.exe',
+      'https://user:pass@downloads.cursor.com/setup.exe'
+    ]) {
+      assert.throws(() => validateDownloadUrl(bad))
+    }
+
+    assert.equal(
+      validateDownloadUrl('https://downloads.cursor.com/setup.exe'),
+      'https://downloads.cursor.com/setup.exe'
+    )
+
+    await withTempDir(async (dir) => {
+      const seenCurlArgs: (readonly string[])[] = []
+      const payload = Buffer.from('MZ-https-only')
+      const dl = new ResumableDownloader({
+        cacheDir: dir,
+        runCurl: async (args) => {
+          seenCurlArgs.push(args)
+          if (args.includes('--head')) {
+            return {
+              exitCode: 0,
+              stdout: `HTTP/1.1 200 OK\r\nContent-Length: ${payload.length}\r\nETag: "ok"\r\n\r\n`,
+              stderr: ''
+            }
+          }
+          const outIdx = args.indexOf('--output')
+          if (outIdx >= 0) await fs.writeFile(args[outIdx + 1], payload)
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+      })
+
+      await assert.rejects(
+        dl.download({
+          id: 'bad_local',
+          cliId: 'cursor',
+          url: 'http://127.0.0.1:9999/setup.exe'
+        }),
+        /Unsupported or insecure download protocol/i
+      )
+
+      const ok = await dl.download({
+        id: 'good_https',
+        cliId: 'cursor',
+        url: 'https://downloads.cursor.com/setup.exe',
+        targetFileName: 'cursor-1.0.0-installer.exe'
+      })
+      assert.equal(ok.bytes, payload.length)
+      assert.ok(seenCurlArgs.length >= 2)
+      for (const args of seenCurlArgs) {
+        const protoIdx = args.indexOf('--proto')
+        const redirIdx = args.indexOf('--proto-redir')
+        assert.ok(protoIdx >= 0 && args[protoIdx + 1] === '=https')
+        assert.ok(redirIdx >= 0 && args[redirIdx + 1] === '=https')
+      }
+    })
   })
 })

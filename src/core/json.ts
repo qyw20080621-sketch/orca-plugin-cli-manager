@@ -71,7 +71,7 @@ function convertJsonValue(value: unknown): JsonValue {
 export function normalizeVersionString(raw: string | null | undefined): string | null {
   if (!raw) return null
   const trimmed = raw.trim()
-  const match = trimmed.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/)
+  const match = trimmed.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/)
   if (match) return match[1]
   const cleaned = trimmed.replace(/^v/i, '')
   return cleaned.length > 0 ? cleaned : null

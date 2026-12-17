@@ -200,7 +200,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
           ) : null}
         </Stack>
 
-        {!item.readOnly ? (
+        {!item.readOnly && item.category !== 'desktop' ? (
           <Row gap="xs" wrap align="center" justify="between">
             <Row gap="xs" wrap align="center">
               {isJobActive && job ? (
@@ -347,7 +347,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
                 </Text>
               ) : null}
 
-              {!isJobActive && (item.canDownloadInstaller || item.downloadedInstallerPath) && item.downloadedInstallerPath ? (
+              {!isJobActive && item.downloadedInstallerPath ? (
                 <Button
                   key={`launch-installer-${item.id}`}
                   size="xs"
@@ -464,7 +464,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
           </Callout>
         ) : null}
 
-        {!item.readOnly && mode === 'catalog' && isInstallOpen ? (
+        {!item.readOnly && item.category !== 'desktop' && mode === 'catalog' && isInstallOpen ? (
           <Box
             key={`install-drawer-${item.id}`}
             border
@@ -531,7 +531,7 @@ export function CliCard({ item, job, locale, mode }: CliCardProps) {
           </Box>
         ) : null}
 
-        {!item.readOnly && isUninstallConfirmOpen ? (
+        {!item.readOnly && item.category !== 'desktop' && isUninstallConfirmOpen ? (
           <Box
             key={`uninstall-confirm-${item.id}`}
             border="danger"

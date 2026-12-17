@@ -13,12 +13,14 @@ import {
   parseElectronUpdaterYml,
   resolveNpmInstallPlan,
   resolveWindowsCommandInvocation,
-  selectGithubReleaseAsset
+  selectGithubReleaseAsset,
+  validateHttpsInstallerUrl,
+  validateHttpsWebUrl
 } from './adapters.ts'
 import { CLI_CATALOG } from './catalog.ts'
 import { ResumableDownloader } from './downloader.ts'
 import { CliManagerEngine } from './engine.ts'
-import { compareVersions, PluginActionError } from './json.ts'
+import { compareVersions, normalizeVersionString, PluginActionError } from './json.ts'
 import { DEFAULT_PROXY_SETTINGS, resolveEffectiveProxy } from './proxy.ts'
 
 async function withTempHome<T>(fn: (homeDir: string) => Promise<T>): Promise<T> {
@@ -205,7 +207,8 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
         const dl = new ResumableDownloader({
           cacheDir: path.join(homeDir, 'cache'),
           pollIntervalMs: 30,
-          retryBaseDelayMs: 10
+          retryBaseDelayMs: 10,
+          allowLocalHttp: true
         })
 
         const execCalls: { file: string; args: readonly string[]; env?: NodeJS.ProcessEnv }[] = []
@@ -353,7 +356,10 @@ describe('CliManagerEngine, catalog, and 4-category adapters', () => {
         await fs.writeFile(path.join(downloadsDir, 'keep.tmp'), 'non-empty')
         await fs.writeFile(path.join(binDir, 'grok.exe'), 'old-grok-binary')
 
-        const dl = new ResumableDownloader({ cacheDir: path.join(homeDir, 'cache') })
+        const dl = new ResumableDownloader({
+          cacheDir: path.join(homeDir, 'cache'),
+          allowLocalHttp: true
+        })
         const engine = new CliManagerEngine({
           downloader: dl,
           detectSystemProxy: async () => ({
@@ -1188,6 +1194,198 @@ stagingPercentage: 100
       // Non-desktop CLI cannot invoke launchInstaller
       await assert.rejects(
         engine.launchInstaller({ cliId: 'codex' }),
+        (err) => err instanceof PluginActionError && err.code === 'not_permitted'
+      )
+    })
+  })
+
+  test('audit hardening: SSRF/private HTTPS rejection, YAML edge cases, external cache deletion reconciliation, MSI launch, and WindowsApps MSIX AUMID launch', async () => {
+    // 1) Strict HTTPS & private/loopback host rejection
+    for (const bad of [
+      'http://downloads.cursor.com/setup.exe',
+      'file:///C:/Windows/win.ini',
+      'javascript:alert(1)',
+      'https://127.0.0.1/setup.exe',
+      'https://localhost/setup.exe',
+      'https://localhost./setup.exe',
+      'https://[::1]/setup.exe',
+      'https://[::ffff:127.0.0.1]/setup.exe',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.1/setup.exe',
+      'https://192.168.1.2/setup.exe',
+      'https://172.16.0.5/setup.exe',
+      'https://intranet/setup.exe',
+      'https://user:pass@downloads.cursor.com/setup.exe'
+    ]) {
+      assert.throws(() => validateHttpsWebUrl(bad))
+      assert.throws(() => validateHttpsInstallerUrl(bad))
+    }
+    assert.throws(() => validateHttpsInstallerUrl('https://downloads.cursor.com/readme.txt'))
+    assert.equal(
+      validateHttpsInstallerUrl('https://downloads.cursor.com/CursorSetup.msi'),
+      'https://downloads.cursor.com/CursorSetup.msi'
+    )
+
+    // 2) YAML parser edge cases: UTF-8 BOM, CRLF, quotes, inline comments, relative path with spaces, multiple files
+    const bomAppUpdate = parseAppUpdateYml(
+      "\uFEFFprovider: generic\r\nurl: 'https://download.deepseek.com/dsh-desk/feeds/win-x64/' # feed\r\nchannel: \"develop\"\r\n"
+    )
+    assert.equal(bomAppUpdate.url, 'https://download.deepseek.com/dsh-desk/feeds/win-x64/')
+    assert.equal(bomAppUpdate.channel, 'develop')
+
+    const complexFeed = parseElectronUpdaterYml(
+      "\uFEFFversion: '0.3.0-rc.3' # latest\r\nfiles:\r\n  -\r\n    url: app.blockmap\r\n    size: 1234\r\n  - url: 'DeepSeek Harness Setup 0.3.0-rc.3.exe'\r\n    sha512: >-\r\n      abcd\r\n      efgh==\r\n    size: 98765\r\n"
+    )
+    assert.equal(complexFeed.version, '0.3.0-rc.3')
+    assert.equal(complexFeed.url, 'DeepSeek Harness Setup 0.3.0-rc.3.exe')
+    assert.equal(complexFeed.sha512, 'abcdefgh==')
+    assert.equal(complexFeed.size, 98765)
+
+    // 3) SemVer prerelease & trailing period normalization
+    assert.equal(normalizeVersionString('codex-cli 0.178.0-alpha.5.'), '0.178.0-alpha.5')
+    assert.ok(compareVersions('0.3.0-rc.2', '0.3.0-rc.3') < 0)
+    assert.equal(compareVersions('0.3.0-rc.3', '0.3.0-rc.3'), 0)
+
+    await withTempHome(async (homeDir) => {
+      const localAppData = path.join(homeDir, 'LocalAppData')
+      const cacheDir = path.join(homeDir, 'cache')
+      await fs.mkdir(cacheDir, { recursive: true })
+
+      // Seed WindowsApps MSIX OpenAI.Codex with PackageFamilyName + AppxManifest.xml
+      const msixDir = path.join(
+        homeDir,
+        'WindowsApps',
+        'OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0'
+      )
+      await fs.mkdir(path.join(msixDir, 'app', 'resources'), { recursive: true })
+      const codexCliExe = path.join(msixDir, 'app', 'resources', 'codex.exe')
+      const chatGptExe = path.join(msixDir, 'app', 'ChatGPT.exe')
+      await fs.writeFile(codexCliExe, 'MZ-cli')
+      await fs.writeFile(chatGptExe, 'MZ-gui')
+      await fs.writeFile(
+        path.join(msixDir, 'AppxManifest.xml'),
+        '<Package><Applications><Application Id="App" Executable="app/ChatGPT.exe" /></Applications></Package>'
+      )
+
+      // Seed Cursor directory with MSI cached installer
+      const cursorDir = path.join(localAppData, 'Programs', 'cursor')
+      await fs.mkdir(path.join(cursorDir, 'resources', 'app'), { recursive: true })
+      await fs.writeFile(
+        path.join(cursorDir, 'resources', 'app', 'product.json'),
+        JSON.stringify({ version: '3.27.22' })
+      )
+      await fs.writeFile(path.join(cursorDir, 'Cursor.exe'), 'MZ-cursor')
+      const cachedMsi = path.join(cacheDir, 'cursor-3.35.4-installer.msi')
+      await fs.writeFile(cachedMsi, 'MSI-payload')
+
+      const launchedCalls: { file: string; args: readonly string[] }[] = []
+      const dl = new ResumableDownloader({ cacheDir })
+      const engine = new CliManagerEngine({
+        downloader: dl,
+        detectSystemProxy: async () => ({ enabled: false, proxyUrl: null, source: 'none' }),
+        launchDetached: async (file, args) => {
+          launchedCalls.push({ file, args })
+        },
+        adapterDeps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: { LOCALAPPDATA: localAppData },
+          execFile: async (file, args) => {
+            if (file === 'powershell.exe' && args.join(' ').includes('Get-AppxPackage')) {
+              return {
+                exitCode: 0,
+                stdout: `${msixDir}\tOpenAI.Codex_2p2nqsd0c76g0\r\n`,
+                stderr: ''
+              }
+            }
+            if (file === codexCliExe && args[0] === '--version') {
+              return { exitCode: 0, stdout: 'codex-cli 0.178.0-alpha.5\r\n', stderr: '' }
+            }
+            return { exitCode: 1, stdout: '', stderr: '' }
+          },
+          fetch: async (url) => {
+            if (url.includes('api2.cursor.sh')) {
+              return makeJsonResponse({
+                version: '3.35.4',
+                productVersion: '3.35.4',
+                url: 'https://downloads.cursor.com/production/win32/x64/CursorSetup-3.35.4.msi'
+              })
+            }
+            return makeJsonResponse({}, 404)
+          }
+        }
+      })
+
+      const checked = await engine.checkUpdates({ cliIds: ['cursor'] })
+      assert.equal(
+        checked.state.items.find((i) => i.id === 'cursor')?.downloadedInstallerPath,
+        cachedMsi
+      )
+
+      // Desktop download-installer rejects spoofed version parameter
+      await assert.rejects(
+        engine.startAction({ cliId: 'cursor', action: 'download-installer', version: '9.9.9' }),
+        (err) => err instanceof PluginActionError && err.code === 'invalid_params'
+      )
+
+      // Launching .msi installer on win32 uses msiexec.exe /i <path> without shell:true
+      const msiLaunch = await engine.launchInstaller({ cliId: 'cursor' })
+      assert.equal(msiLaunch.launched, true)
+      assert.equal(launchedCalls[0].file, 'msiexec.exe')
+      assert.deepEqual(launchedCalls[0].args, ['/i', cachedMsi])
+
+      // WindowsApps MSIX Codex Desktop launches via explorer.exe shell:AppsFolder\<PFN>!<AppId>
+      const codexLaunch = await engine.launchDesktopApp({ cliId: 'codex-desktop' })
+      assert.equal(codexLaunch.launched, true)
+      assert.equal(codexLaunch.appPath, 'shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App')
+      assert.equal(launchedCalls[1].file, 'explorer.exe')
+      assert.deepEqual(launchedCalls[1].args, [
+        'shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App'
+      ])
+
+      // External deletion of cached installer is reconciled by getState() AND scanInstalled()
+      await fs.rm(cachedMsi, { force: true })
+      const stateAfterExternalDelete = await engine.getState()
+      assert.equal(
+        stateAfterExternalDelete.items.find((i) => i.id === 'cursor')?.downloadedInstallerPath,
+        null
+      )
+      await assert.rejects(
+        engine.launchInstaller({ cliId: 'cursor' }),
+        (err) => err instanceof PluginActionError && err.code === 'action_failed'
+      )
+
+      // Non-GUI .plugin-appserver/codex.exe fallback is NOT launchable as a GUI desktop app
+      const appServerDir = path.join(homeDir, '.codex', 'plugins', '.plugin-appserver')
+      await fs.mkdir(appServerDir, { recursive: true })
+      const appServerExe = path.join(appServerDir, 'codex.exe')
+      await fs.writeFile(appServerExe, 'MZ-cli-only')
+
+      const cliOnlyEngine = new CliManagerEngine({
+        downloader: dl,
+        detectSystemProxy: async () => ({ enabled: false, proxyUrl: null, source: 'none' }),
+        launchDetached: async () => {},
+        adapterDeps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: { LOCALAPPDATA: path.join(homeDir, 'EmptyLocal') },
+          execFile: async (file, args) => {
+            if (file === appServerExe && args[0] === '--version') {
+              return { exitCode: 0, stdout: 'codex-cli 0.178.0-alpha.5\r\n', stderr: '' }
+            }
+            return { exitCode: 1, stdout: '', stderr: '' }
+          },
+          fetch: async () => makeJsonResponse({}, 404)
+        }
+      })
+      const cliOnlyState = await cliOnlyEngine.scanInstalled()
+      const cliOnlyCodex = cliOnlyState.items.find((i) => i.id === 'codex-desktop')
+      assert.equal(cliOnlyCodex?.installed, true)
+      assert.equal(cliOnlyCodex?.canLaunchApp, false)
+      await assert.rejects(
+        cliOnlyEngine.launchDesktopApp({ cliId: 'codex-desktop' }),
         (err) => err instanceof PluginActionError && err.code === 'not_permitted'
       )
     })

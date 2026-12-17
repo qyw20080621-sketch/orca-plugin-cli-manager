@@ -277,7 +277,7 @@ export interface UiStrings {
   updateAvailable: string
   readOnlyBadge: string
   chinaMirrorBadge: string
-  showAll24: string
+  showAllInstallable: (count: number) => string
   versionInputLabel: string
   versionInputPlaceholder: string
   channelSelectLabel: string
@@ -388,7 +388,7 @@ const EN_STRINGS: UiStrings = {
   updateAvailable: 'Update available',
   readOnlyBadge: 'Read-only',
   chinaMirrorBadge: 'China Mirror',
-  showAll24: 'Show all 24 CLIs',
+  showAllInstallable: (count) => `Show all ${count} CLIs`,
   versionInputLabel: 'Version (optional)',
   versionInputPlaceholder: 'latest or e.g. 1.0.112',
   channelSelectLabel: 'Channel',
@@ -502,7 +502,7 @@ const ZH_STRINGS: UiStrings = {
   updateAvailable: '有可用更新',
   readOnlyBadge: '只读托管',
   chinaMirrorBadge: '支持国内镜像',
-  showAll24: '显示全部 24 个 CLI',
+  showAllInstallable: (count) => `显示全部 ${count} 个 CLI`,
   versionInputLabel: '指定版本（可选）',
   versionInputPlaceholder: 'latest 或例如 1.0.112',
   channelSelectLabel: '发布通道',
